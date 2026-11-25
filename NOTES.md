@@ -7,6 +7,62 @@ the next change can be judged against the same evidence.
 The machine: one 24 GB Apple-silicon laptop, one user, 5 to 20 coding agents at a time across
 several projects (Rust builds and test suites, GPU renders and training, long CPU simulations).
 
+## 25 Nov 2026: a checker for "can anything get stuck?"
+
+**Why.** The ordering rule grew a third interacting part the same day (first come per slot, the
+two-minute window, running ahead), tested on three hand-picked cases. The owner asked for
+something like TLA+ so we would know that jobs do not get stuck. There is no Java on the machine,
+and a TLA+ model would be a second copy of the rule that can drift from the code. So the rule
+was pulled out as a pure function (`queue_block`) and `check_queue.py` explores every reachable
+state of small queues by calling that same function. About 20,000 states per queue, 9 seconds.
+
+**Result on the rule as shipped.** No stuck state, no starvation, and no client's worst wait is
+longer with running ahead than without, in three queues: the incident above, short jobs on both
+of a waiter's slots, and two overlapping multi-slot waiters. Worst waits in minutes (model limits
+are 1 to 4 minutes), running ahead off then on:
+
+| queue | clients | off | on |
+|---|---|---|---|
+| incident | build, both, render, train | 6, 4.5, 9, 7 | 6, 4.5, 9, 6.5 |
+| two-lanes | build, check, both, render | 4, 7, 5, 7 | 4, 7, 5, 4 |
+| overlap | both, gpusim, build, render | 3.5, 6, 5, 7 | 3.5, 5.5, 5, 7 |
+
+**What that says about running ahead.** It never lengthens a worst wait, which was the claim.
+It does not always shorten one either: in the incident queue the short render's worst case is 9
+minutes both ways, because its worst case is sitting behind a long GPU job, which no rule here
+fixes. The gain shows where the alternative was waiting for nothing (7 to 4 in two-lanes).
+
+**The checker was checked.** Three deliberately broken rules must each be caught
+(`--self-test`): a later job overtaking on the same slot, a multi-slot waiter reserving
+nothing, and running ahead that ignores when the holder must end. All three produce a
+starvation trace.
+
+**A lesson about the model.** With time in whole minutes the third broken rule was not reported
+as starvation, only as a slightly longer wait. Two one-minute jobs started in the same minute
+always ended together, so they could never take turns in front of a waiter. At 30 second steps
+they can, and the starvation appears. A model's step has to be finer than the shortest job, or it
+hides exactly the interleavings that matter.
+
+**The two-minute window, measured.** With the window removed (`AGENT_BUILD_STRICT_AFTER=0`) and
+running ahead on, no worst wait gets longer and four get half a minute shorter (both 4.5 to 4 and
+3.5 to 3, train 6.5 to 6, gpusim 5.5 to 5). So in the worst case the window only costs. What it
+buys is not a worst case: it lets a long job use a free slot behind a blocked waiter, which was
+the complaint of 23 Nov. Whether that is worth the delay is a throughput question the checker
+does not answer; it would take the record of real hold times listed under open questions.
+
+**Outside the model.** Memory, slots held through other tools, sleep, a killed wrapper, and the
+gap between reading the job files and taking the locks (treated as one step).
+
+**Why not Quint.** The owner's Buddies project checks its designs with Quint, a TLA+ dialect
+(`buddies/docs/design-specs.md`). Its own rule is "a proof covers the model, not the code: drive
+the real implementation with the model's transitions". Here the rule is forty lines, so the
+checker drives the real function directly and no second copy exists. Quint's simulator samples
+traces and its full check (Apalache) needs a JVM this machine lacks; starvation is a property of
+infinite runs, which an exhaustive search of a small graph settles outright. If the tool grows
+state that is not this easy to enumerate (several users, priorities, preemption), write the Quint
+model then. The README's table of promises follows that guide's other rule: every invariant
+names its guard, and a missing guard is written ❌.
+
 ## 25 Nov 2026: the GPU sat free while GPU-only jobs queued behind jobs waiting for the build slot
 
 **Seen.** `agent-build --status` at 11:12:
@@ -110,7 +166,9 @@ by whoever saw the problems. Treat the "seen" parts as second-hand.
 
 ## Open questions
 
-- Should the two-minute window of 23 Nov be removed now that running ahead exists?
+- Should the two-minute window of 23 Nov be removed now that running ahead exists? The checker
+  says it only lengthens worst waits; what it buys is throughput for long jobs (see the checker
+  entry). Needs real hold-time data.
 - Should a job be able to pass when the waiter is blocked on a slot held through another tool,
   given only the cap and no known end? It would delay the waiter by at most 15 minutes, once.
 - Limits are guesses by the caller. A record of declared against actual hold times per label

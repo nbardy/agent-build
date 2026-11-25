@@ -158,5 +158,10 @@ sleep 0.4
 wait
 "$ab" --gpu true; check "a dead PID in the file does not" "$?" 0
 
+# Catches: an ordering rule under which some job can wait for ever or the queue can stop, in any
+# small queue (check_queue.py visits every state), and a checker that would not notice one.
+python3 "$here/check_queue.py" >"$T/model.out" 2>&1; check "no small queue gets stuck, starves a job or lengthens a worst wait" "$?" 0
+python3 "$here/check_queue.py" --self-test >"$T/mutants.out" 2>&1; check "the checker catches three broken ordering rules" "$?" 0
+
 [[ $fail == 0 ]] && echo "all checks passed" || echo "SOME CHECKS FAILED"
 exit $fail

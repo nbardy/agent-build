@@ -334,6 +334,49 @@ def names(slots):
     return "+".join(NAMES[s] for s in SLOTS if s in slots)
 
 
+def bound_for_pass(job, waiter, others, now):
+    """The running job whose limit lets `job` use slots the earlier `waiter` has reserved, or None.
+
+    The waiter also needs a slot this job does not. While that slot is held, the waiter cannot
+    start, so a job that is certain to end before the holder's own limit does not move the
+    latest moment the waiter can start. If the holder ends early the waiter is delayed by at
+    most this job's limit, which is why that limit is also capped (AGENT_BUILD_PASS_MAX).
+    Only holders started by this tool count: their limits are enforced, a foreign lock's is not."""
+    if job["limit_min"] > pass_max_min():
+        return None
+    ends = now + job["limit_min"] * 60 + PASS_MARGIN_S
+    blocking = set(waiter["slots"]) - set(job["slots"])
+    for r in others:
+        if (r["state"] == "running" and r.get("limit_min") is not None and set(r["slots"]) & blocking
+                and ends <= r["since"] + r["limit_min"] * 60):
+            return r
+    return None
+
+
+def queue_block(job, others, now):
+    """Who goes first: (the earlier waiter `job` must wait behind, or None; {pid: bounding job} for
+    the waiters it may run ahead of). This is the whole ordering policy and it is pure: no clock,
+    no files, no locks. check_queue.py explores every small queue with this same function.
+
+    An earlier waiter always goes first for the slot it is actually blocked on. Its other slots
+    stay open to later jobs until it has waited STRICT_AFTER_S; from then on it reserves them
+    all, so a job that needs several slots cannot be starved. A reserved slot is still lent to a
+    short job that is certain to be gone in time (bound_for_pass): without that, GPU-only renders
+    queued for an hour behind jobs waiting for the build slot while the GPU sat free."""
+    ahead_of = {}
+    for j in others:
+        if j["state"] == "waiting" and j.get("seq", 0) < job["seq"] and set(j["slots"]) & set(job["slots"]):
+            on = j.get("blocked_on")
+            if on in job["slots"]:
+                return j, {}
+            if on is None or now - j["since"] >= strict_after_s():
+                bound = bound_for_pass(job, j, others, now)
+                if bound is None:
+                    return j, {}
+                ahead_of[j["pid"]] = bound
+    return None, ahead_of
+
+
 class Stop(Exception):
     """A stop signal arrived while this job was still waiting for its slots."""
 
@@ -400,45 +443,12 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
             return STOPPED
         return code
 
-    def bound_for_pass(waiter, others):
-        """The running job whose limit lets this job use slots an earlier waiter has reserved, or None.
-
-        The waiter also needs a slot this job does not. While that slot is held, the waiter cannot
-        start, so a job that is certain to end before the holder's own limit does not move the
-        latest moment the waiter can start. If the holder ends early the waiter is delayed by at
-        most this job's limit, which is why that limit is also capped (AGENT_BUILD_PASS_MAX).
-        Only holders started by this tool count: their limits are enforced, a foreign lock's is not."""
-        if limit_min > pass_max_min():
-            return None
-        ends = time.time() + limit_min * 60 + PASS_MARGIN_S
-        blocking = set(waiter["slots"]) - set(need)
-        for r in others:
-            if (r["state"] == "running" and r.get("limit_min") is not None and set(r["slots"]) & blocking
-                    and ends <= r["since"] + r["limit_min"] * 60):
-                return r
-        return None
-
     def try_all():
         """Take every slot or none. Returns None when held, else what is in the way."""
-        mine = job["seq"]
         others = jobs(d)
-        ahead_of = {}
-        for j in others:
-            if j["state"] == "waiting" and j.get("seq", 0) < mine and set(j["slots"]) & set(need):
-                # An earlier waiter always goes first for the slot it is actually blocked on. Its
-                # other slots stay open to later jobs until it has waited STRICT_AFTER_S; from then
-                # on it reserves them all, so a job that needs several slots cannot be starved.
-                # A reserved slot is still lent to a short job that is certain to be gone in time
-                # (bound_for_pass): without that, GPU-only renders queued for an hour behind jobs
-                # waiting for the build slot while the GPU sat free.
-                on = j.get("blocked_on")
-                if on in need:
-                    return ("queue", j)
-                if on is None or time.time() - j["since"] >= strict_after_s():
-                    bound = bound_for_pass(j, others)
-                    if bound is None:
-                        return ("queue", j)
-                    ahead_of[j["pid"]] = bound
+        waiter, ahead_of = queue_block(job, others, time.time())
+        if waiter is not None:
+            return ("queue", waiter)
         mem = memory()
         if mem:
             recent = sum(j.get("mem_gb") or 0 for j in others if j["state"] == "running" and time.time() - j["since"] < 60)

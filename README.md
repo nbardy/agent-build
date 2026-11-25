@@ -147,6 +147,28 @@ chmod +x ~/.local/bin/agent-build
 - **Nesting.** A command started under a slot that calls `agent-build` again for the same slot
   runs at once.
 
+## What is guaranteed, and by what
+
+Every promise names the thing that keeps it. A row marked ❌ is a promise the tool does not keep.
+
+| Promise | Kept by | Checked by |
+|---|---|---|
+| One holder per slot | `flock(2)` on the slot file, or the guarded PID file | `test.sh`: the second job starts after the first ends |
+| A job holds all its slots or none | `try_all` releases what it took on any miss | `test.sh`: a job waiting for heavy+gpu holds neither |
+| No stale lock | the kernel drops the lock when the wrapper exits | `test.sh`: the slot is free after a cancel |
+| First come, first served on each slot | `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test.sh`: first in, first out |
+| A job that needs several slots is not starved | `queue_block`: it reserves all its slots after `AGENT_BUILD_STRICT_AFTER` | `check_queue.py`: STARVED |
+| Running ahead lengthens nobody's worst wait | `bound_for_pass`: the passing job's limit ends before the holder's | `check_queue.py`: STARVED and WORST WAIT |
+| The queue never stops with jobs waiting | `queue_block` only ever defers to an earlier job | `check_queue.py`: STUCK |
+| No job holds a slot without bound | the wrapper stops its job at the limit | `test.sh`: a job past its class limit exits 75 |
+| No caller blocks for ever | the bounded wait | `test.sh`: a bounded wait exits 69 |
+| Nothing starts under the memory floor | `try_all` reads memory before taking slots | `test.sh`: below the floor nothing starts |
+| A night's sleep does not use up a wait or a limit | awake-time clocks; the holder moves its recorded start | ❌ not tested: a test cannot make the machine sleep |
+| A slot held through another tool is bounded | ❌ its limit is reported in `--status`, not enforced | |
+| A job stays inside its slot | ❌ if the wrapper is killed with SIGKILL the job runs on, unlocked | |
+| Memory stays above the floor while jobs run | ❌ checked only when a job starts | |
+| Reading the queue and taking the locks is one step | ❌ they are two; `check_queue.py` treats them as one | |
+
 ## Settings
 
 | Variable | Meaning | Default |
@@ -195,6 +217,24 @@ Runs in a private temporary directory: mutual exclusion, independent classes, al
 acquisition, first in first out, running ahead and its two refusals, bounded wait, hold limits,
 the memory floor, status, cancel of running and waiting jobs, nested calls and the PID-file GPU
 lock.
+
+### Can anything get stuck?
+
+```sh
+./check_queue.py              # every state of three small queues
+./check_queue.py --self-test  # three deliberately broken rules; each must be caught
+```
+
+The ordering rule is one pure function, `queue_block`. `check_queue.py` imports that function from
+the tool itself and visits every state a small queue can reach: clients that arrive at any time
+and come back for ever, waiters that try in any order and read each other's records late, jobs that
+finish at any moment or are stopped at their limit. It reports a counterexample trace if the queue
+can stop with jobs waiting, if any client can wait for ever while others keep running, or if
+running ahead makes any client's worst wait longer. `test.sh` runs both commands. Change the rule,
+or add a class, and this tells you in seconds whether something can now starve.
+
+It checks the rule, not the machinery around it: memory, locks held through other tools, sleep
+and a killed wrapper are outside the model.
 
 [NOTES.md](NOTES.md) records what went wrong on a real machine and why each rule exists. Add to
 it when the tool surprises you.
