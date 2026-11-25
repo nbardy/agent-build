@@ -27,9 +27,15 @@ jobs (5 to 12 minute limits). A job may pass only if it ends half a minute befor
 seconds only. Against long holders (a 50 minute build) the rule opens often; against short ones it almost never
 does, and the waiter's free slot stays frozen.
 
-**Not changed.** Two candidate fixes, both already under open questions: lend the slot on the cap alone (the
-waiter is then delayed by at most the cap, once), or let the declared limit be very short for jobs that are
-(this check does its work in three or four minutes). `check_queue.py` can price the first one.
+**Not changed.** Two candidate fixes were on the table: lend the slot on the cap alone, or declare very short
+limits for jobs that are short (this check does its work in three or four minutes).
+
+**The first candidate is unsafe, and the checker already says so.** "Lend on the cap alone" is the third broken
+rule in `check_queue.py --self-test` (running ahead that ignores when the holder must end). It starves: two
+short jobs on the waiter's two slots take turns in front of it for ever. My note above said the waiter would be
+delayed "by at most the cap, once"; that is wrong, because after the first pass ends the other slot's short
+holder licenses the next. A safe version needs memory: a waiter that has been passed once may not be passed
+again until it has run. That is new state in the job file and a new rule to check, so it is not a quick fix.
 
 **A second lesson, about limits.** The same job was then stopped at its 8 minute limit with its last step
 still running: the limit was the caller's guess, made low so the job could run ahead. A limit low enough to
