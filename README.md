@@ -47,7 +47,7 @@ Classes combine. The job gets every slot it names, or waits holding none.
 | Option | Meaning |
 |---|---|
 | `--max-wait MIN` | Give up after MIN minutes in the queue (default 10). Exit 69; nothing was run. |
-| `--max-minutes N REASON` | Hold the slots up to N minutes instead of the class limit. The reason shows in `--status`. |
+| `--max-minutes N REASON` | Hold the slots up to N minutes instead of the class limit. The reason shows in `--status`. Declare a short limit for a short job: it is what lets the job run ahead of a blocked one (see Order). |
 | `--mem GB` | Memory the job will use. It starts only when that still leaves the free-memory floor. |
 
 | Command | Meaning |
@@ -97,7 +97,9 @@ Put something like this in the instructions file your agents read:
 > Run anything heavy through `agent-build`, with the class it needs: builds and test suites
 > (no flag), small single-package checks (`--light`), GPU work (`--gpu`), long CPU simulations
 > (`--sim`). Wrap the work, not the thinking: if you loop render, think, render, wrap each render
-> batch, so a slot is never held while you decide what to do next. If a command exits 69, the
+> batch, so a slot is never held while you decide what to do next. Give a short job its real
+> length with `--max-minutes N "what it is"`: a job declared at 15 minutes or less can run on a
+> free slot ahead of a job that is stuck waiting for a different one. If a command exits 69, the
 > queue was busy: do something else and retry. If it exits 75, read the reason.
 
 ## Install
@@ -123,11 +125,22 @@ chmod +x ~/.local/bin/agent-build
   several slots leaves its other slots open to later jobs for its first two minutes
   (`AGENT_BUILD_STRICT_AFTER`, seconds); after that it reserves all of them, so it cannot be
   starved and free slots are not frozen behind it either.
+- **Running ahead.** A reserved slot is still lent to a later job that is certain to be gone in
+  time. The waiter needs a second slot that some running job holds, and it cannot start before
+  that job ends. So a later job may use the waiter's free slot when its own limit is at most 15
+  minutes (`AGENT_BUILD_PASS_MAX`) and ends, with half a minute to spare, before the holder's
+  limit does. The latest moment the waiter can start does not move. If the holder finishes
+  early, the waiter is delayed by at most the passing job's limit. Limits are enforced, so "is
+  certain" is literal; a slot held through another tool has no enforced limit and lends nothing.
+  The passing job says whom it ran ahead of, and `--status` shows it.
 - **Memory.** Nothing starts while available memory (after the job's `--mem`, and the `--mem`
   of jobs started in the last minute) is under the floor. Available means free plus reclaimable
   pages on macOS and `MemAvailable` on Linux.
 - **Limits.** The wrapper stops its own job when the hold limit passes: SIGTERM to the job's
   process group, SIGKILL ten seconds later. A cancel works the same way.
+- **Sleep.** Waits and holds count awake time. A machine that sleeps for seven hours does not
+  wake to waiters that gave up or to jobs stopped at their limit. A holder moves its recorded
+  start forward by the time slept, so `--status` and the arithmetic above stay right.
 - **Idle.** "idle now" means the holder's whole process tree used no measurable CPU for one
   second. It is a hint; nothing is stopped for being idle. A GPU job can be fully busy with an
   idle CPU, so on the gpu slot it reads "cpu idle (normal for GPU work)".
@@ -144,6 +157,7 @@ chmod +x ~/.local/bin/agent-build
 | `AGENT_BUILD_LIMITS` | Hold limits in minutes, for example `heavy=45,gpu=90` | heavy 30, light 10, gpu 60, sim 120 |
 | `AGENT_BUILD_MIN_FREE_PCT` | Free-memory floor, percent of total; 0 turns it off | 10 |
 | `AGENT_BUILD_STRICT_AFTER` | Seconds a multi-slot waiter leaves its unblocked slots open to later jobs | 120 |
+| `AGENT_BUILD_PASS_MAX` | Longest limit, in minutes, of a job that may run ahead on a reserved slot; 0 turns that off | 15 |
 
 ### Sharing locks with existing scripts
 
@@ -178,5 +192,9 @@ cannot be given the reason, and its hold limit is flagged, not enforced.
 ```
 
 Runs in a private temporary directory: mutual exclusion, independent classes, all-or-nothing
-acquisition, first in first out, bounded wait, hold limits, the memory floor, status, cancel of
-running and waiting jobs, nested calls and the PID-file GPU lock.
+acquisition, first in first out, running ahead and its two refusals, bounded wait, hold limits,
+the memory floor, status, cancel of running and waiting jobs, nested calls and the PID-file GPU
+lock.
+
+[NOTES.md](NOTES.md) records what went wrong on a real machine and why each rule exists. Add to
+it when the tool surprises you.

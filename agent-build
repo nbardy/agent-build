@@ -40,6 +40,8 @@ IDS = {v: k for k, v in NAMES.items()}
 GAVE_UP = 69  # EX_UNAVAILABLE: the wait ran out, nothing was run
 STOPPED = 75  # EX_TEMPFAIL: cancelled, or past its hold limit
 GRACE_S = 10.0  # between SIGTERM and SIGKILL of a stopped job's process group
+PASS_MARGIN_S = 30.0  # a job that runs ahead of a waiter must end this long before the limit that bounds it
+SLEPT_S = 5.0  # wall time ahead of awake time by more than this means the machine slept
 
 OWN_VAR = "AGENT_BUILD_HELD"  # "PID:slot,slot;PID:slot": slots held up the process tree
 COMPAT_VAR = os.environ.get("AGENT_BUILD_ENV")  # a foreign gate's "PID:slot" variable, if any
@@ -281,9 +283,17 @@ def floor_pct():
     return float(os.environ.get("AGENT_BUILD_MIN_FREE_PCT", "10"))
 
 
-def ago(since):
-    s = max(0, int(time.time() - since))
+def pass_max_min():
+    return float(os.environ.get("AGENT_BUILD_PASS_MAX", "15"))
+
+
+def span(seconds):
+    s = max(0, int(seconds))
     return "%dh%02dm" % (s // 3600, s % 3600 // 60) if s >= 3600 else "%dm%02ds" % (s // 60, s % 60)
+
+
+def ago(since):
+    return span(time.time() - since)
 
 
 def jobs(d):
@@ -343,12 +353,17 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
     job_path = os.path.join(d, "job.%d" % me)
     cancel_path = os.path.join(d, "cancel.%d" % me)
     asked = time.time()
+    # Waits and holds are measured in awake time (the monotonic clock stops while the machine sleeps).
+    # On wall time a laptop that slept overnight woke to waiters that had "given up" and to a render
+    # stopped at its 20 minute limit after 20 seconds of work.
+    asked_awake = time.monotonic()
     job = {"pid": me, "seq": next_seq(d), "slots": need, "state": "waiting", "since": int(asked), "label": label,
            "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason}
     locks = {s: lock_for(d, s) for s in need}
     child = [None]
     stopped = [0]
     over_limit = [False]
+    passed = {}  # pid of an earlier waiter this job ran ahead of -> the running job whose limit bounds that
 
     def on_signal(signum, _frame):
         stopped[0] = signum
@@ -385,18 +400,45 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
             return STOPPED
         return code
 
+    def bound_for_pass(waiter, others):
+        """The running job whose limit lets this job use slots an earlier waiter has reserved, or None.
+
+        The waiter also needs a slot this job does not. While that slot is held, the waiter cannot
+        start, so a job that is certain to end before the holder's own limit does not move the
+        latest moment the waiter can start. If the holder ends early the waiter is delayed by at
+        most this job's limit, which is why that limit is also capped (AGENT_BUILD_PASS_MAX).
+        Only holders started by this tool count: their limits are enforced, a foreign lock's is not."""
+        if limit_min > pass_max_min():
+            return None
+        ends = time.time() + limit_min * 60 + PASS_MARGIN_S
+        blocking = set(waiter["slots"]) - set(need)
+        for r in others:
+            if (r["state"] == "running" and r.get("limit_min") is not None and set(r["slots"]) & blocking
+                    and ends <= r["since"] + r["limit_min"] * 60):
+                return r
+        return None
+
     def try_all():
         """Take every slot or none. Returns None when held, else what is in the way."""
         mine = job["seq"]
         others = jobs(d)
+        ahead_of = {}
         for j in others:
             if j["state"] == "waiting" and j.get("seq", 0) < mine and set(j["slots"]) & set(need):
                 # An earlier waiter always goes first for the slot it is actually blocked on. Its
                 # other slots stay open to later jobs until it has waited STRICT_AFTER_S; from then
                 # on it reserves them all, so a job that needs several slots cannot be starved.
+                # A reserved slot is still lent to a short job that is certain to be gone in time
+                # (bound_for_pass): without that, GPU-only renders queued for an hour behind jobs
+                # waiting for the build slot while the GPU sat free.
                 on = j.get("blocked_on")
-                if on is None or on in need or time.time() - j["since"] >= strict_after_s():
+                if on in need:
                     return ("queue", j)
+                if on is None or time.time() - j["since"] >= strict_after_s():
+                    bound = bound_for_pass(j, others)
+                    if bound is None:
+                        return ("queue", j)
+                    ahead_of[j["pid"]] = bound
         mem = memory()
         if mem:
             recent = sum(j.get("mem_gb") or 0 for j in others if j["state"] == "running" and time.time() - j["since"] < 60)
@@ -412,6 +454,8 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
                 for t in taken:
                     locks[t].release()
                 return ("slot", s)
+        passed.clear()
+        passed.update(ahead_of)
         return None
 
     def describe(block, busy=None):
@@ -435,7 +479,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
         announced = False
         pause = 0.05
         while block is not None:
-            waited = time.time() - asked
+            waited = time.monotonic() - asked_awake
             owner = None
             if block[0] == "slot":
                 h = locks[block[1]].holder()
@@ -445,7 +489,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
             if waited >= max_wait_min * 60:
                 sys.stderr.write(
                     "agent-build: gave up after %s waiting for %s. Nothing was run. Retry later, wait longer "
-                    "with --max-wait MIN, or look at `agent-build --status`.\n" % (ago(asked), describe(block)))
+                    "with --max-wait MIN, or look at `agent-build --status`.\n" % (span(waited), describe(block)))
                 return finish(GAVE_UP)
             if not announced and waited >= 1.5:
                 busy = None
@@ -469,12 +513,23 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
         return finish(128 + stopped[0])
 
     started = time.time()
-    for s in need:
-        write_atomic(os.path.join(d, "slot.%s.info" % s), "holder=%d owner=%d since=%d label=%s\n" % (me, me, started, label.replace("\n", " ")))
-    job.update(state="running", since=int(started))
-    write_atomic(job_path, json.dumps(job))
+    started_awake = time.monotonic()
+
+    def record_held_since(since):
+        for s in need:
+            write_atomic(os.path.join(d, "slot.%s.info" % s), "holder=%d owner=%d since=%d label=%s\n" % (me, me, since, label.replace("\n", " ")))
+        job.update(state="running", since=int(since))
+        write_atomic(job_path, json.dumps(job))
+
+    if passed:
+        job["ahead_of"] = sorted(passed)
+    record_held_since(started)
     if announced:
-        sys.stderr.write("agent-build: %s acquired after %s.\n" % (names(need), ago(asked)))
+        sys.stderr.write("agent-build: %s acquired after %s.\n" % (names(need), span(time.monotonic() - asked_awake)))
+    for pid, bound in sorted(passed.items()):
+        sys.stderr.write(
+            "agent-build: running ahead of pid %d, which is waiting for %s held by pid %d. This job is stopped at its "
+            "limit of %g minutes, before that one's.\n" % (pid, names(bound["slots"]), bound["pid"], limit_min))
 
     env = dict(os.environ)
     env[OWN_VAR] = ";".join(filter(None, [os.environ.get(OWN_VAR, ""), "%d:%s" % (me, ",".join(need))]))
@@ -511,12 +566,20 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
             return finish(127)
         code = None
         kill_at = None
+        slept = 0.0
         while code is None:
             try:
                 code = child[0].wait(timeout=0.5)
             except subprocess.TimeoutExpired:
-                now = time.time()
-                if not stopped[0] and now - started > limit_min * 60:
+                now = time.monotonic()
+                # Others read this job's end as its recorded start plus its limit. After a sleep, move the
+                # recorded start forward by the time slept, so --status does not call the job over its
+                # limit and a pass is not refused or granted on a wrong end.
+                gap = (time.time() - started) - (now - started_awake)
+                if gap - slept > SLEPT_S:
+                    slept = gap
+                    record_held_since(started + slept)
+                if not stopped[0] and now - started_awake > limit_min * 60:
                     over_limit[0] = True
                     stopped[0] = signal.SIGTERM
                     try:
@@ -564,6 +627,8 @@ def status():
             j = ours.get(h["owner"])
             limit = j.get("limit_min", lim[s]) if j else lim[s]
             note = "limit %gm%s" % (limit, ": " + j["reason"] if j and j.get("reason") else "")
+            if j and j.get("ahead_of"):
+                note += " (ahead of pid %s)" % ", ".join(str(p) for p in j["ahead_of"])
             if time.time() - h["since"] > limit * 60:
                 note = "OVER its limit of %gm%s" % (limit, "" if j else " (held through another tool, which does not enforce it)")
             print("%-6s held %s by pid %d, %s, %s: %s" % (NAMES[s], ago(h["since"]), h["owner"], label(s, h["owner"]), note, h["label"]))

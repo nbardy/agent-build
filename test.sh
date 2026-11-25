@@ -6,6 +6,7 @@ ab="$here/agent-build"
 T="$(mktemp -d "${TMPDIR:-/tmp}/agent-build-test.XXXXXX")"
 export AGENT_BUILD_DIR="$T" AGENT_BUILD_MIN_FREE_PCT=0
 unset AGENT_BUILD_HELD AGENT_BUILD_ENV AGENT_BUILD_GPU_PIDFILE AGENT_BUILD_GPU_ENV AGENT_BUILD_LIMITS AGENT_BUILD_MAX_WAIT
+unset AGENT_BUILD_STRICT_AFTER AGENT_BUILD_PASS_MAX
 fail=0
 check() { if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 has() { if [[ "$2" == *"$3"* ]]; then echo "ok   $1"; else echo "FAIL $1: '$2' lacks '$3'"; fail=1; fi; }
@@ -102,6 +103,32 @@ AGENT_BUILD_STRICT_AFTER=0 "$ab" --gpu --heavy true 2>/dev/null &
 sleep 0.9
 t0=$(now); AGENT_BUILD_STRICT_AFTER=0 "$ab" --gpu true 2>/dev/null; t1=$(now)
 check "once the earlier job has waited long enough, it goes first" "$(perl -e "print(($t1 - $t0) > 1.0 ? 1 : 0)")" 1
+wait
+
+# Catches: a free GPU standing idle behind a job that is waiting for the build slot and cannot start anyway.
+"$ab" sleep 3 &
+sleep 0.4
+"$ab" --gpu --heavy true 2>/dev/null &
+sleep 0.9
+t0=$(now); AGENT_BUILD_STRICT_AFTER=0 "$ab" --gpu --max-minutes 1 "short render" true 2>"$T/pass.err"; t1=$(now)
+check "a short gpu job runs ahead of a waiter that is blocked on heavy" "$(perl -e "print(($t1 - $t0) < 1.0 ? 1 : 0)")" 1
+has "and says whom it ran ahead of" "$(cat "$T/pass.err")" "running ahead of pid"
+wait
+# Catches: that pass delaying the waiter past the moment it was certain to start (the job could outlast the holder).
+"$ab" --max-minutes 1 "holder with a near limit" sleep 3 &
+sleep 0.4
+"$ab" --gpu --heavy true 2>/dev/null &
+sleep 0.9
+t0=$(now); AGENT_BUILD_STRICT_AFTER=0 "$ab" --gpu --max-minutes 1 "short render" true 2>/dev/null; t1=$(now)
+check "but not when it could outlast the holder's limit" "$(perl -e "print(($t1 - $t0) > 1.0 ? 1 : 0)")" 1
+wait
+# Catches: the pass not being switchable off.
+"$ab" sleep 3 &
+sleep 0.4
+"$ab" --gpu --heavy true 2>/dev/null &
+sleep 0.9
+t0=$(now); AGENT_BUILD_PASS_MAX=0 AGENT_BUILD_STRICT_AFTER=0 "$ab" --gpu --max-minutes 1 "short render" true 2>/dev/null; t1=$(now)
+check "and not when AGENT_BUILD_PASS_MAX is 0" "$(perl -e "print(($t1 - $t0) > 1.0 ? 1 : 0)")" 1
 wait
 
 # Catches: a later job overtaking an earlier one for the same slot.
