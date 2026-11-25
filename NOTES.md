@@ -7,6 +7,35 @@ the next change can be judged against the same evidence.
 The machine: one 24 GB Apple-silicon laptop, one user, 5 to 20 coding agents at a time across
 several projects (Rust builds and test suites, GPU renders and training, long CPU simulations).
 
+## 25 Nov 2026: running ahead seen live, and a free slot it did not rescue
+
+**Seen.** The first job to run ahead in real use, a light static check declared at 8 minutes:
+
+```
+agent-build: waiting for pid 56849, which is ahead in the queue for light+gpu (dev.sh in .../loft-perf).
+agent-build: light acquired after 1h02m.
+agent-build: running ahead of pid 4136, which is waiting for heavy held by pid 77883. This job is stopped at
+its limit of 8 minutes, before that one's.
+```
+
+So the rule works as written: it passed a waiter that was blocked on heavy. But it first waited an hour for
+the light slot, which for most of that hour was free and reserved by a job waiting for `light+gpu`.
+
+**Why it did not pass that one.** That waiter was blocked on the GPU, and the GPU is held by a rotation of short
+jobs (5 to 12 minute limits). A job may pass only if it ends half a minute before the holder's limit, so an
+8 minute job needs a holder with more than 8.5 minutes left, which a 10 minute holder has for its first 90
+seconds only. Against long holders (a 50 minute build) the rule opens often; against short ones it almost never
+does, and the waiter's free slot stays frozen.
+
+**Not changed.** Two candidate fixes, both already under open questions: lend the slot on the cap alone (the
+waiter is then delayed by at most the cap, once), or let the declared limit be very short for jobs that are
+(this check does its work in three or four minutes). `check_queue.py` can price the first one.
+
+**A second lesson, about limits.** The same job was then stopped at its 8 minute limit with its last step
+still running: the limit was the caller's guess, made low so the job could run ahead. A limit low enough to
+pass and a limit high enough to finish pull against each other, and the caller has no data for either. The
+record of declared against actual hold times (open questions) would fix both guesses.
+
 ## 25 Nov 2026: a checker for "can anything get stuck?"
 
 **Why.** The ordering rule grew a third interacting part the same day (first come per slot, the
