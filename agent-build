@@ -16,18 +16,24 @@
       --gpu-util PCT           declared GPU share in 1..100 (default 100 = exclusive; implies --gpu)
       --cpu PCT                declared CPU budget in 0..100 (honest cooperative cap; default by class)
       --cpu-cores N            same as --cpu, expressed in cores (converted via host CPU count)
+      --priority high|normal|low   queue priority (default normal)
+      --preemptible            allow TERM, re-queue and restart of this command from its own checkpoint
       --mem GB                 memory the job will use; it starts only when that leaves the floor free
       --max-wait MIN           give up after MIN minutes in the queue (default 10): exit 69
       --max-minutes N REASON   hold the slots up to N minutes instead of the class limit
                                (heavy 30, light 10, gpu 60, sim 120); past it the job is stopped: exit 75
 
   agent-build --status                   every slot's holder, age and activity; the queue; memory
+  agent-build --bump PID [PRIORITY]      move a waiter to the front of its new priority (default high)
+  agent-build --demote PID               move a waiter to the back of the queue at low priority
+  agent-build --preempt [PID] REASON     ask a running, preemptible job to yield (default: heavy holder)
   agent-build --cancel [PID] REASON      stop a job; whoever started it reads REASON: exit 75
 
 A slot is a lock held by this wrapper while COMMAND runs as its child. It ends with the wrapper,
 however the wrapper ends, so there is never a stale lock to clean up.
 """
 
+from contextlib import contextmanager
 import errno
 import fcntl
 import json
@@ -40,11 +46,13 @@ import time
 HEAVY, LIGHT, GPU, SIM = "0", "light", "gpu", "sim"
 SLOTS = (HEAVY, LIGHT, GPU, SIM)  # also the order locks are tried in
 NAMES = {HEAVY: "heavy", LIGHT: "light", GPU: "gpu", SIM: "sim"}
+PRIORITIES = {"high": 1, "normal": 0, "low": -1}
 IDS = {v: k for k, v in NAMES.items()}
 GAVE_UP = 69  # EX_UNAVAILABLE: the wait ran out, nothing was run
 STOPPED = 75  # EX_TEMPFAIL: cancelled, or past its hold limit
 GRACE_S = 10.0  # between SIGTERM and SIGKILL of a stopped job's process group
 PASS_MARGIN_S = 30.0  # a job that runs ahead of a waiter must end this long before the limit that bounds it
+STRICT_AFTER_S = 120.0  # age at which a waiter reserves its slots and competes at high priority
 SLEPT_S = 5.0  # wall time ahead of awake time by more than this means the machine slept
 
 OWN_VAR = "AGENT_BUILD_HELD"  # "PID:slot,slot;PID:slot": slots held up the process tree
@@ -380,7 +388,7 @@ def memory():
 
 
 def strict_after_s():
-    return float(os.environ.get("AGENT_BUILD_STRICT_AFTER", "120"))
+    return float(os.environ.get("AGENT_BUILD_STRICT_AFTER", STRICT_AFTER_S))
 
 
 def floor_pct():
@@ -445,8 +453,15 @@ def ago(since):
     return span(time.time() - since)
 
 
-def jobs(d):
-    """Live jobs started by this tool, in queue order. Dead ones are swept."""
+@contextmanager
+def budget_guard(d):
+    with open(os.path.join(d, "budget.guard"), "a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        yield
+
+
+def jobs(d, sweep=False):
+    """Live jobs started by this tool. Sweep dead records only while holding budget.guard."""
     out = []
     for name in os.listdir(d):
         if not name.startswith("job.") or name.count(".") != 1:
@@ -459,8 +474,8 @@ def jobs(d):
             continue
         if alive(j["pid"]):
             out.append(j)
-        else:
-            for stale in (path, os.path.join(d, "cancel.%d" % j["pid"])):
+        elif sweep:
+            for stale in (path, os.path.join(d, "cancel.%d" % j["pid"]), os.path.join(d, "preempt.%d" % j["pid"])):
                 try:
                     os.unlink(stale)
                 except OSError:
@@ -502,6 +517,25 @@ def bound_for_pass(job, waiter, others, now):
     return None
 
 
+def queue_key(job, now):
+    """A waiter ages into high priority at its reservation deadline, then competes by sequence."""
+    priority = job.get("priority", 0)
+    if now >= job.get("strict_at", job["since"] + STRICT_AFTER_S):
+        priority = PRIORITIES["high"]
+    return -priority, job.get("seq", 0)
+
+
+def aging_deadline(waiting, now, front=False):
+    """Keep aging deadlines in sequence order, even when callers set different strict delays."""
+    deadlines = [now + strict_after_s()]
+    deadlines.extend(j.get("strict_at", j["since"] + STRICT_AFTER_S) for j in waiting)
+    return min(deadlines) if front else max(deadlines)
+
+
+def reserved(job, now):
+    return now - job["since"] >= strict_after_s() or now >= job.get("strict_at", float("inf"))
+
+
 def queue_block(job, others, now):
     """Who goes first: (the earlier waiter `job` must wait behind, or None; {pid: bounding job} for
     the waiters it may run ahead of). This is the whole ordering policy and it is pure: no clock,
@@ -513,12 +547,13 @@ def queue_block(job, others, now):
     short job that is certain to be gone in time (bound_for_pass): without that, GPU-only renders
     queued for an hour behind jobs waiting for the build slot while the GPU sat free."""
     ahead_of = {}
+    order = queue_key(job, now)
     for j in others:
-        if j["state"] == "waiting" and j.get("seq", 0) < job["seq"] and set(j["slots"]) & set(job["slots"]):
+        if j["state"] == "waiting" and queue_key(j, now) < order and set(j["slots"]) & set(job["slots"]):
             on = j.get("blocked_on")
             if on in job["slots"]:
                 return j, {}
-            if on is None or now - j["since"] >= strict_after_s():
+            if on is None or reserved(j, now):
                 bound = bound_for_pass(job, j, others, now)
                 if bound is None:
                     return j, {}
@@ -526,11 +561,35 @@ def queue_block(job, others, now):
     return None, ahead_of
 
 
-class Stop(Exception):
-    """A stop signal arrived while this job was still waiting for its slots."""
+def stop_group(child, signum):
+    """Give the whole group its grace period, even if the leader exits before a worker."""
+    def active():
+        # Pin the group ID by leaving our child unreaped. Zombies have released their resources,
+        # and killpg(pgid, 0) can report EPERM for an exiting group on macOS.
+        scan = subprocess.run(["ps", "-Ao", "pgid=,stat="], capture_output=True, text=True)
+        members = (line.split() for line in scan.stdout.splitlines() if line.strip())
+        return scan.returncode != 0 or any(g == str(child.pid) and not st.startswith("Z") for g, st in members)
+
+    def send(sig):
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            if active():
+                sys.stderr.write("agent-build: permission denied signalling group %d; waiting for it to exit.\n" % child.pid)
+
+    end = time.monotonic() + GRACE_S
+    send(signum)
+    while active():
+        if end is not None and time.monotonic() >= end:
+            send(signal.SIGKILL)
+            end = None
+        time.sleep(0.25)
+    return child.wait()
 
 
-def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
+def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, priority=0, preemptible=False):
     d = state_dir()
     if os.environ.get("AGENT_BUILD", "on") == "off":
         os.execvp(cmd[0], cmd)
@@ -546,109 +605,83 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
     label = "%s in %s" % (os.path.basename(cmd[0]), os.getcwd())
     job_path = os.path.join(d, "job.%d" % me)
     cancel_path = os.path.join(d, "cancel.%d" % me)
-    asked = time.time()
-    # Waits and holds are measured in awake time (the monotonic clock stops while the machine sleeps).
-    # On wall time a laptop that slept overnight woke to waiters that had "given up" and to a render
-    # stopped at its 20 minute limit after 20 seconds of work.
-    asked_awake = time.monotonic()
-    job = {"pid": me, "seq": next_seq(d), "slots": need, "state": "waiting", "since": int(asked), "label": label,
+    preempt_path = os.path.join(d, "preempt.%d" % me)
+    job = {"pid": me, "slots": need, "label": label, "preemptible": preemptible,
            "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason,
            "gpu_pct": eff_gpu_pct, "cpu_pct": eff_cpu_pct}
     locks = {s: lock_for(d, s, eff_gpu_pct) for s in need}
-    child = [None]
-    stopped = [0]
-    over_limit = [False]
-    passed = {}  # pid of an earlier waiter this job ran ahead of -> the running job whose limit bounds that
+    stopped = 0
 
     def on_signal(signum, _frame):
-        stopped[0] = signum
-        if child[0] is None:
-            raise Stop()
-        try:
-            os.killpg(child[0].pid, signal.SIGTERM if os.path.exists(cancel_path) else signum)
-        except OSError:
-            pass
+        # Let the owner of the child act on this, including signals received during Popen or re-queue.
+        nonlocal stopped
+        stopped = signum
 
-    def release_all():
-        for lock in locks.values():
-            lock.release()
+    def enqueue(rank):
+        now = time.time()
+        peers = (j for j in jobs(d) if j["state"] == "waiting" and j["pid"] != me
+                 and (rank == PRIORITIES["low"] or j.get("priority", 0) == rank))
+        job.update(state="waiting", priority=rank, seq=next_seq(d), since=now,
+                   strict_at=aging_deadline(peers, now), blocked_on=None)
+        job.pop("ahead_of", None)
+        write_atomic(job_path, json.dumps(job))
 
-    def finish(code):
-        release_all()
-        try:
-            with open(cancel_path) as f:
-                why = f.read().strip()
-        except OSError:
-            why = None
-        for p in (job_path, cancel_path):
-            try:
-                os.unlink(p)
-            except OSError:
-                pass
-        if why is not None:
-            sys.stderr.write("agent-build: this job was cancelled. Reason given: %s\n" % why)
-            return STOPPED
-        if over_limit[0]:
-            sys.stderr.write(
-                "agent-build: this job was stopped after holding the %s slot for %g minutes, its limit. "
-                "If it needs longer, run it with --max-minutes N 'reason'.\n" % (names(need), limit_min))
-            return STOPPED
-        return code
+    def record_held_since(since):
+        for s in need:
+            write_atomic(os.path.join(d, "slot.%s.info" % s), "holder=%d owner=%d since=%d label=%s\n" % (me, me, since, label.replace("\n", " ")))
+        job.update(state="running", since=since, blocked_on=None)
+        write_atomic(job_path, json.dumps(job))
 
-    def try_all():
-        """Take every slot or none atomically under budget.guard. Returns None when held, else what is in the way."""
-        with open(os.path.join(d, "budget.guard"), "a") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            others = [j for j in jobs(d) if j["pid"] != me]
-            now = time.time()
-            waiter, ahead_of = queue_block(job, others, now)
-            if waiter is not None:
-                return ("queue", waiter)
-            running = [j for j in others if j["state"] == "running"]
-            running_gpu = [j for j in running if GPU in j["slots"]]
-            # Memory floor (tighter floor when sharing the GPU concurrently with another running GPU job).
-            sharing_gpu = GPU in need and eff_gpu_pct < 100.0 and bool(running_gpu)
-            min_mem_pct = gpu_share_floor_pct() if sharing_gpu else floor_pct()
-            mem = memory()
-            if mem:
-                recent = sum(j.get("mem_gb") or 0 for j in running if now - j["since"] < 60)
-                left = mem[0] - (recent + (mem_gb or 0)) * 2 ** 30
-                if left < min_mem_pct / 100 * mem[1]:
-                    return ("memory", (100.0 * mem[0] / mem[1], min_mem_pct))
-            taken = []
-            for s in need:
-                ok = locks[s].try_take_with_budget(running_gpu) if s == GPU else locks[s].try_take()
-                if ok:
-                    taken.append(s)
-                else:
-                    # Never keep one shared lock while blocked on another.
-                    for t in taken:
-                        locks[t].release()
-                    return ("slot", s)
-            # Cooperative CPU budget check (checked after slot availability so slot-blocked jobs
-            # accurately report blocked_on=<slot> and enable pass-ahead on their free slots).
-            if eff_cpu_pct > 0:
-                cpu_block = None
-                for j in others:
-                    if (j["state"] == "waiting" and j.get("seq", 0) < job["seq"]
-                            and j.get("blocked_on") == "cpu" and now - j["since"] >= strict_after_s()):
-                        cpu_block = ("queue", j)
-                        break
-                if cpu_block is None:
-                    used_cpu = sum(job_cpu_pct(j) for j in running)
-                    max_cpu = cpu_max_util()
-                    if used_cpu > 0 and used_cpu + eff_cpu_pct > max_cpu + 1e-6:
-                        cpu_block = ("cpu", (used_cpu, max_cpu))
-                if cpu_block is not None:
-                    for t in taken:
-                        locks[t].release()
-                    return cpu_block
-            # Mark running BEFORE releasing budget.guard so another concurrent waiter sees our gpu_pct/cpu_pct!
-            job.update(state="running", since=int(now), blocked_on=None)
-            write_atomic(job_path, json.dumps(job))
-            passed.clear()
-            passed.update(ahead_of)
-            return None
+    def try_all(others, now, passed):
+        """Called under budget.guard. Take every slot or none; return what is in the way."""
+        waiter, ahead_of = queue_block(job, others, now)
+        if waiter is not None:
+            return ("queue", waiter)
+        running = [j for j in others if j["state"] == "running"]
+        running_gpu = [j for j in running if GPU in j["slots"]]
+        # Memory floor (tighter floor when sharing the GPU concurrently with another running GPU job).
+        sharing_gpu = GPU in need and eff_gpu_pct < 100.0 and bool(running_gpu)
+        min_mem_pct = gpu_share_floor_pct() if sharing_gpu else floor_pct()
+        mem = memory()
+        if mem:
+            recent = sum(j.get("mem_gb") or 0 for j in running if now - j["since"] < 60)
+            left = mem[0] - (recent + (mem_gb or 0)) * 2 ** 30
+            if left < min_mem_pct / 100 * mem[1]:
+                return ("memory", (100.0 * mem[0] / mem[1], min_mem_pct))
+        taken = []
+        for s in need:
+            ok = locks[s].try_take_with_budget(running_gpu) if s == GPU else locks[s].try_take()
+            if ok:
+                taken.append(s)
+            else:
+                # Never keep one shared lock while blocked on another.
+                for t in taken:
+                    locks[t].release()
+                return ("slot", s)
+        # Cooperative CPU budget check (checked after slot availability so slot-blocked jobs
+        # accurately report blocked_on=<slot> and enable pass-ahead on their free slots).
+        if eff_cpu_pct > 0:
+            cpu_block = None
+            for j in others:
+                if (j["state"] == "waiting" and queue_key(j, now) < queue_key(job, now)
+                        and j.get("blocked_on") == "cpu"
+                        and (reserved(j, now) or j.get("priority", 0) > job["priority"])):
+                    cpu_block = ("queue", j)
+                    break
+            if cpu_block is None:
+                used_cpu = sum(job_cpu_pct(j) for j in running)
+                max_cpu = cpu_max_util()
+                if used_cpu > 0 and used_cpu + eff_cpu_pct > max_cpu + 1e-6:
+                    cpu_block = ("cpu", (used_cpu, max_cpu))
+            if cpu_block is not None:
+                for t in taken:
+                    locks[t].release()
+                return cpu_block
+        if ahead_of:
+            job["ahead_of"] = sorted(ahead_of)
+        record_held_since(now)
+        passed.update(ahead_of)
+        return None
 
     def describe(block, busy=None):
         kind, what = block
@@ -664,15 +697,26 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
         return "the %s slot, held by pid %d for %s%s (%s)" % (
             NAMES[what], h["owner"], ago(h["since"]), ", %s now" % busy if busy else "", h["label"])
 
-    for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        signal.signal(s, on_signal)
-    write_atomic(job_path, json.dumps(job))
-    try:
-        block = try_all()
-        probe = None  # (owner pid, cpu seconds, when) of the first holder seen, to tell busy from idle
+    def attempt(requeued):
+        """Wait for admission and run once. None means the child was preempted and may restart."""
+        asked_awake = time.monotonic()
+        probe = None
         announced = False
+        passed = {}
         pause = 0.05
-        while block is not None:
+        while not stopped:
+            with budget_guard(d):
+                # A bump and admission must agree on the same record, including writes to blocked_on.
+                live = {j["pid"]: j for j in jobs(d, sweep=True)}
+                job.update(live.pop(me))
+                started = time.time()
+                block = try_all(live.values(), started, passed)
+                if block is None:
+                    break
+                on = block[1] if block[0] == "slot" else ("cpu" if block[0] == "cpu" else None)
+                if job.get("blocked_on") != on:
+                    job["blocked_on"] = on
+                    write_atomic(job_path, json.dumps(job))
             waited = time.monotonic() - asked_awake
             owner = None
             if block[0] == "slot":
@@ -682,9 +726,10 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
                 probe = (owner, cpu_seconds(owner), time.time())
             if waited >= max_wait_min * 60:
                 sys.stderr.write(
-                    "agent-build: gave up after %s waiting for %s. Nothing was run. Retry later, wait longer "
-                    "with --max-wait MIN, or look at `agent-build --status`.\n" % (span(waited), describe(block)))
-                return finish(GAVE_UP)
+                    "agent-build: gave up after %s waiting for %s. %s Retry later, wait longer "
+                    "with --max-wait MIN, or look at `agent-build --status`.\n" % (span(waited), describe(block),
+                     "The command did not restart." if requeued else "Nothing was run."))
+                return GAVE_UP
             if not announced and waited >= 1.5:
                 busy = None
                 if probe and probe[0] == owner and time.time() - probe[2] >= 1.0:
@@ -696,34 +741,57 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
                     "agent-build: it gives up after %g minutes (--max-wait MIN). See the queue with "
                     "`agent-build --status`.\n" % (describe(block, busy), max_wait_min))
                 announced = True
-            on = block[1] if block[0] == "slot" else ("cpu" if block[0] == "cpu" else None)
-            if job.get("blocked_on") != on:
-                job["blocked_on"] = on
-                write_atomic(job_path, json.dumps(job))
             time.sleep(pause)
             pause = min(pause * 1.5, 0.5)
-            block = try_all()
-    except Stop:
-        return finish(128 + stopped[0])
-
-    started = time.time()
-    started_awake = time.monotonic()
-
-    def record_held_since(since):
-        for s in need:
-            write_atomic(os.path.join(d, "slot.%s.info" % s), "holder=%d owner=%d since=%d label=%s\n" % (me, me, since, label.replace("\n", " ")))
-        job.update(state="running", since=int(since))
-        write_atomic(job_path, json.dumps(job))
-
-    if passed:
-        job["ahead_of"] = sorted(passed)
-    record_held_since(started)
-    if announced:
-        sys.stderr.write("agent-build: %s acquired after %s.\n" % (names(need), span(time.monotonic() - asked_awake)))
-    for pid, bound in sorted(passed.items()):
-        sys.stderr.write(
-            "agent-build: running ahead of pid %d, which is waiting for %s held by pid %d. This job is stopped at its "
-            "limit of %g minutes, before that one's.\n" % (pid, names(bound["slots"]), bound["pid"], limit_min))
+        if stopped:
+            return 128 + stopped
+        if announced:
+            sys.stderr.write("agent-build: %s acquired after %s.\n" % (names(need), span(time.monotonic() - asked_awake)))
+        for pid, bound in sorted(passed.items()):
+            sys.stderr.write(
+                "agent-build: running ahead of pid %d, which is waiting for %s held by pid %d. This job is stopped at its "
+                "limit of %g minutes, before that one's.\n" % (pid, names(bound["slots"]), bound["pid"], limit_min))
+        started_awake = time.monotonic()
+        try:
+            child = subprocess.Popen(cmd, env=env, preexec_fn=in_child)
+        except OSError as e:
+            sys.stderr.write("agent-build: cannot run %s: %s\n" % (cmd[0], e.strerror))
+            return 127
+        slept = 0.0
+        try:
+            while child.poll() is None:
+                now = time.monotonic()
+                if stopped:
+                    code = stop_group(child, stopped)
+                    return code if code >= 0 else 128 - code
+                if now - started_awake > limit_min * 60:
+                    stop_group(child, signal.SIGTERM)
+                    sys.stderr.write(
+                        "agent-build: this job was stopped after holding the %s slot for %g minutes, its limit. "
+                        "If it needs longer, run it with --max-minutes N 'reason'.\n" % (names(need), limit_min))
+                    return STOPPED
+                if preemptible and os.path.exists(preempt_path):
+                    stop_group(child, signal.SIGTERM)
+                    return None
+                # After sleep, move the recorded start so bounds and --status still use awake time.
+                gap = (time.time() - started) - (now - started_awake)
+                if gap - slept > SLEPT_S:
+                    slept = gap
+                    with budget_guard(d):
+                        record_held_since(started + slept)
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            code = child.returncode
+            return code if code >= 0 else 128 - code
+        finally:
+            if tty:
+                signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+                try:
+                    os.tcsetpgrp(0, os.getpgrp())
+                except OSError:
+                    pass
 
     env = dict(os.environ)
     env[OWN_VAR] = ";".join(filter(None, [os.environ.get(OWN_VAR, ""), "%d:%s" % (me, ",".join(need))]))
@@ -754,60 +822,52 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
         if small:
             os.nice(10)
 
-    try:
-        # Lock descriptors are not inherited (Python opens files close-on-exec), so a daemon the
-        # job leaves behind, such as a compiler cache server, cannot keep a slot.
-        try:
-            child[0] = subprocess.Popen(cmd, env=env, preexec_fn=in_child)
-        except OSError as e:
-            sys.stderr.write("agent-build: cannot run %s: %s\n" % (cmd[0], e.strerror))
-            return finish(127)
-        code = None
-        kill_at = None
-        slept = 0.0
-        while code is None:
-            try:
-                code = child[0].wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
-                now = time.monotonic()
-                # Others read this job's end as its recorded start plus its limit. After a sleep, move the
-                # recorded start forward by the time slept, so --status does not call the job over its
-                # limit and a pass is not refused or granted on a wrong end.
-                gap = (time.time() - started) - (now - started_awake)
-                if gap - slept > SLEPT_S:
-                    slept = gap
-                    record_held_since(started + slept)
-                if not stopped[0] and now - started_awake > limit_min * 60:
-                    over_limit[0] = True
-                    stopped[0] = signal.SIGTERM
-                    try:
-                        os.killpg(child[0].pid, signal.SIGTERM)
-                    except OSError:
-                        pass
-                if stopped[0] and kill_at is None:
-                    kill_at = now + GRACE_S
-                if kill_at is not None and now > kill_at:
-                    try:
-                        os.killpg(child[0].pid, signal.SIGKILL)
-                    except OSError:
-                        pass
-    finally:
-        if tty:
-            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
-            try:
-                os.tcsetpgrp(0, os.getpgrp())
-            except OSError:
-                pass
-    return finish(code if code >= 0 else 128 - code)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_signal)
+    with budget_guard(d):
+        for path in (cancel_path, preempt_path):
+            if os.path.exists(path):  # left by a dead wrapper with this PID
+                os.unlink(path)
+        enqueue(priority)
+    requeued = False
+    while True:
+        code = attempt(requeued)
+        cancelled = None
+        with budget_guard(d):
+            for lock in locks.values():
+                lock.release()
+            if os.path.exists(cancel_path):
+                with open(cancel_path) as f:
+                    cancelled = f.read().strip()
+                os.unlink(cancel_path)
+                code = STOPPED
+            if os.path.exists(preempt_path):
+                with open(preempt_path) as f:
+                    why = f.read().strip()
+                os.unlink(preempt_path)
+            if code is None and not stopped:
+                enqueue(PRIORITIES["low"])
+            else:
+                os.unlink(job_path)
+                if code is None:
+                    code = 128 + stopped
+        if code is not None:
+            if cancelled is not None:
+                sys.stderr.write("agent-build: this job was cancelled. Reason given: %s\n" % cancelled)
+            return code
+        sys.stderr.write("agent-build: preempted (%s); re-queueing behind higher-priority work...\n" % why)
+        requeued = True
 
 
 def status():
     d = state_dir()
-    live = jobs(d)
+    with budget_guard(d):
+        now = time.time()
+        live = jobs(d, sweep=True)
+        held = {s: lock_for(d, s).holder() for s in SLOTS}
     ours = {j["pid"]: j for j in live}
     running = [j for j in live if j["state"] == "running"]
     lim = limits()
-    held = {s: lock_for(d, s).holder() for s in SLOTS}
     gpu_holders = [j for j in running if GPU in j["slots"]]
     owners = sorted({h["owner"] for h in held.values() if h} | {j["pid"] for j in gpu_holders})
     before = {p: cpu_seconds(p) for p in owners}
@@ -817,6 +877,13 @@ def status():
     # The busy/idle hint is CPU time. A GPU job can be working flat out with almost none, so on
     # the gpu slot an idle CPU is reported as exactly that, not as an idle job.
     label = lambda slot, pid: "cpu idle (normal for GPU work)" if slot == GPU and busy[pid] == "idle" else busy[pid] + " now"
+
+    def flags(j):
+        priority = next(name for name, value in PRIORITIES.items() if value == j.get("priority", 0))
+        if j["state"] == "waiting" and priority != "high" and queue_key(j, now)[0] == -PRIORITIES["high"]:
+            priority += " (aged to high)"
+        return "priority %s%s" % (priority, ", preemptible" if j.get("preemptible") else "")
+
     for s in SLOTS:
         if s == GPU and gpu_holders:
             for idx, j in enumerate(gpu_holders):
@@ -828,6 +895,7 @@ def status():
                 if time.time() - j["since"] > limit * 60:
                     note = "OVER its limit of %gm" % limit
                 res = "%.0f%% gpu, %.0f%% cpu" % (job_gpu_pct(j), job_cpu_pct(j))
+                res += ", " + flags(j)
                 prefix = "%-6s" % NAMES[s] if idx == 0 else "      "
                 print("%s held %s by pid %d (%s), %s, %s: %s" % (prefix, ago(j["since"]), pid, res, label(s, pid), note, j["label"]))
             continue
@@ -844,11 +912,11 @@ def status():
                 note += " (ahead of pid %s)" % ", ".join(str(p) for p in j["ahead_of"])
             if time.time() - h["since"] > limit * 60:
                 note = "OVER its limit of %gm%s" % (limit, "" if j else " (held through another tool, which does not enforce it)")
-            cpu_s = " (%.0f%% cpu)" % job_cpu_pct(j) if j else ""
+            cpu_s = " (%.0f%% cpu, %s)" % (job_cpu_pct(j), flags(j)) if j else ""
             print("%-6s held %s by pid %d%s, %s, %s: %s" % (NAMES[s], ago(h["since"]), h["owner"], cpu_s, label(s, h["owner"]), note, h["label"]))
-    waiting = [j for j in live if j["state"] == "waiting"]
+    waiting = sorted((j for j in live if j["state"] == "waiting"), key=lambda j: queue_key(j, now))
     for n, j in enumerate(waiting, 1):
-        res = " (%.0f%% cpu%s)" % (job_cpu_pct(j), ", %.0f%% gpu" % job_gpu_pct(j) if GPU in j["slots"] else "")
+        res = " (%.0f%% cpu%s, %s)" % (job_cpu_pct(j), ", %.0f%% gpu" % job_gpu_pct(j) if GPU in j["slots"] else "", flags(j))
         print("queue %d: pid %d, waiting %s for %s%s: %s" % (n, j["pid"], ago(j["since"]), names(j["slots"]), res, j["label"]))
     used_cpu = sum(job_cpu_pct(j) for j in running)
     used_gpu = sum(job_gpu_pct(j) for j in gpu_holders) if gpu_holders else (100.0 if held[GPU] else 0.0)
@@ -859,47 +927,93 @@ def status():
     return 0
 
 
-def cancel(args):
-    d = state_dir()
-    holders = {s: lock_for(d, s).holder() for s in SLOTS}
-    if args and args[0].isdigit():
-        pid, reason = int(args[0]), " ".join(args[1:])
-    else:
-        h = holders[HEAVY]
-        if not h:
-            sys.stderr.write("agent-build: the heavy slot is free. Name a PID from --status to cancel another job.\n")
-            return 1
-        pid, reason = h["owner"], " ".join(args)
-    if not reason.strip():
-        sys.stderr.write("agent-build: --cancel needs a reason; the job's owner will read it.\n")
+def reorder(action, args):
+    """Move a waiter and report its place in the same snapshot used for admission."""
+    if (not args or not args[0].isdigit() or int(args[0]) <= 0 or len(args) > 2
+            or len(args) == 2 and (action != "--bump" or args[1] not in PRIORITIES)):
+        sys.stderr.write(USAGE)
         return 2
-    if not alive(pid):
-        sys.stderr.write("agent-build: no such process %d.\n" % pid)
-        return 1
-    ours = any(j["pid"] == pid for j in jobs(d))
-    if ours:
-        write_atomic(os.path.join(d, "cancel.%d" % pid), "%s (cancelled from %s)\n" % (reason.strip(), os.getcwd()))
-    elif pid not in [h["owner"] for h in holders.values() if h]:
-        sys.stderr.write("agent-build: pid %d is not a job in this queue (see --status).\n" % pid)
-        return 1
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except OSError as e:
-        sys.stderr.write("agent-build: cannot signal %d: %s\n" % (pid, e.strerror))
-        return 1
-    end = time.time() + GRACE_S + 5
-    while alive(pid) and time.time() < end:
+    pid = int(args[0])
+    rank = args[1] if len(args) == 2 else ("high" if action == "--bump" else "low")
+    d = state_dir()
+    with budget_guard(d):
+        waiting = [j for j in jobs(d) if j["state"] == "waiting"]
+        job = next((j for j in waiting if j["pid"] == pid), None)
+        if job is None:
+            sys.stderr.write("agent-build: pid %d is not waiting in this queue (see --status).\n" % pid)
+            return 1
+        if "priority" not in job:
+            sys.stderr.write("agent-build: pid %d was started by a wrapper that cannot read live priority changes.\n" % pid)
+            return 1
+        now = time.time()
+        seq = min(j["seq"] for j in waiting) - 1 if action == "--bump" else next_seq(d)
+        # Moving a waiter starts a new turn for priority aging; its actual wait limit keeps counting.
+        peers = (j for j in waiting if j != job and (action == "--demote" or j.get("priority", 0) == PRIORITIES[rank]))
+        deadline = aging_deadline(peers, now, front=action == "--bump")
+        job.update(priority=PRIORITIES[rank], seq=seq, strict_at=deadline)
+        write_atomic(os.path.join(d, "job.%d" % pid), json.dumps(job))
+        waiting.sort(key=lambda j: queue_key(j, now))
+        print("queue %d: pid %d, priority %s" % (waiting.index(job) + 1, pid, rank))
+    return 0
+
+
+def stop_job(action, args):
+    d = state_dir()
+    explicit = args and args[0].isdigit()
+    reason = " ".join(args[1:] if explicit else args).strip()
+    if not reason:
+        sys.stderr.write("agent-build: %s needs a reason; the job's owner will read it.\n" % action)
+        return 2
+    with budget_guard(d):
+        if explicit:
+            pid = int(args[0])
+        else:
+            h = lock_for(d, HEAVY).holder()
+            if not h:
+                sys.stderr.write("agent-build: the heavy slot is free. Name a PID from --status for %s.\n" % action)
+                return 1
+            pid = h["owner"]
+        job = next((j for j in jobs(d) if j["pid"] == pid), None)
+        if action == "--preempt":
+            if not job or not job.get("preemptible"):
+                sys.stderr.write("agent-build: pid %d is not preemptible. Use --cancel or launch it with --preemptible.\n" % pid)
+                return 1
+            if job["state"] != "running" or os.path.exists(os.path.join(d, "cancel.%d" % pid)):
+                sys.stderr.write("agent-build: pid %d must be running and not cancelling to preempt it.\n" % pid)
+                return 1
+            path = os.path.join(d, "preempt.%d" % pid)
+            if not os.path.exists(path):
+                write_atomic(path, reason + "\n")
+            # Only the wrapper signals its child group. A late request cannot signal a restarted command.
+            print("agent-build: requested preemption of pid %d." % pid)
+            return 0
+        if job:
+            write_atomic(os.path.join(d, "cancel.%d" % pid), "%s (cancelled from %s)\n" % (reason, os.getcwd()))
+        elif not any(h and h.get("owner") == pid for h in (lock_for(d, s).holder() for s in SLOTS)):
+            sys.stderr.write("agent-build: pid %d is not a job in this queue (see --status).\n" % pid)
+            return 1
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError as e:
+            sys.stderr.write("agent-build: cannot signal %d: %s\n" % (pid, e.strerror))
+            return 1
+
+    def active():
+        return alive(pid) and (not job or os.path.exists(os.path.join(d, "job.%d" % pid)))
+
+    end = time.monotonic() + GRACE_S + 5
+    while active() and time.monotonic() < end:
         time.sleep(0.2)
-    if alive(pid):
+    if active():
         print("agent-build: pid %d has not exited yet." % pid)
         return 1
-    print("agent-build: stopped pid %d%s." % (pid, "; it reported your reason to its caller" if ours else " (it holds its slot through another tool, so it could not be given the reason)"))
+    print("agent-build: stopped pid %d%s." % (pid, "; it reported your reason to its caller" if job else " (it holds its slot through another tool, so it could not be given the reason)"))
     return 0
 
 
 USAGE = ("usage: agent-build [--light] [--gpu] [--gpu-share] [--gpu-util PCT] [--sim] [--heavy] "
-         "[--cpu PCT] [--cpu-cores N] [--mem GB] [--max-wait MIN] [--max-minutes N REASON] COMMAND [ARG ...]\n"
-         "       agent-build --status | --cancel [PID] REASON | --help\n")
+         "[--cpu PCT] [--cpu-cores N] [--priority high|normal|low] [--preemptible] [--mem GB] [--max-wait MIN] [--max-minutes N REASON] COMMAND [ARG ...]\n"
+         "       agent-build --status | --bump PID [PRIORITY] | --demote PID | --preempt [PID] REASON | --cancel [PID] REASON | --help\n")
 
 
 def main(argv):
@@ -908,8 +1022,11 @@ def main(argv):
         return 0 if argv else 2
     if argv[0] == "--status":
         return status()
-    if argv[0] == "--cancel":
-        return cancel(argv[1:])
+    if argv[0] in ("--bump", "--demote"):
+        return reorder(argv[0], argv[1:])
+    if argv[0] in ("--cancel", "--preempt"):
+        return stop_job(argv[0], argv[1:])
+    priority, preemptible = PRIORITIES["normal"], False
     want, mem_gb, declared, gpu_pct, cpu_pct = set(), None, None, 100.0, None
     max_wait = minutes(os.environ.get("AGENT_BUILD_MAX_WAIT", "10"), "AGENT_BUILD_MAX_WAIT")
     i = 0
@@ -939,6 +1056,12 @@ def main(argv):
                     raise ValueError
                 cpu_pct = min(100.0, 100.0 * cores / max(1, os.cpu_count() or 1))
                 i += 2
+            elif opt == "--priority" and argv[i + 1] in PRIORITIES:
+                priority = PRIORITIES[argv[i + 1]]
+                i += 2
+            elif opt == "--preemptible":
+                preemptible = True
+                i += 1
             elif opt == "--mem":
                 mem_gb = float(argv[i + 1])
                 i += 2
@@ -958,7 +1081,8 @@ def main(argv):
     if i >= len(argv):
         sys.stderr.write(USAGE)
         return 2
-    return run(want or {HEAVY}, argv[i:], mem_gb, max_wait, declared, gpu_pct=gpu_pct, cpu_pct=cpu_pct)
+    return run(want or {HEAVY}, argv[i:], mem_gb, max_wait, declared,
+               gpu_pct=gpu_pct, cpu_pct=cpu_pct, priority=priority, preemptible=preemptible)
 
 
 if __name__ == "__main__":

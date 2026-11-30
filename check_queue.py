@@ -3,7 +3,7 @@
 
     ./check_queue.py              all scenarios (under a minute)
     ./check_queue.py incident     one scenario
-    ./check_queue.py --self-test  three deliberately broken policies; each must be caught
+    ./check_queue.py --self-test  deliberately broken policies; each must be caught
 
 This is a model checker for agent-build's queue. It does not model the policy: it imports
 `queue_block` from the agent-build file beside it and calls it. What it models is the world around
@@ -48,7 +48,7 @@ STRICT_TICKS = 2
 os.environ["AGENT_BUILD_STRICT_AFTER"] = str(STRICT_TICKS * TICK)  # a waiter reserves all its slots after a minute
 H, G, S = ab.HEAVY, ab.GPU, ab.SIM
 
-# name -> (slots, limit in minutes). A limit of 1 is a short job; PASS_MAX is set to 1 or 2 below.
+# name -> (slots, limit in minutes[, priority]). A limit of 1 is a short job.
 SCENARIOS = {
     # 25 Nov: a build holds heavy, a heavy+gpu job waits on it, short and long gpu jobs queue behind.
     "incident": {"build": ((H,), 4), "both": ((H, G), 2), "render": ((G,), 1), "train": ((G,), 3)},
@@ -56,7 +56,15 @@ SCENARIOS = {
     "two-lanes": {"build": ((H,), 4), "check": ((H,), 1), "both": ((H, G), 2), "render": ((G,), 1)},
     # Two waiters for several slots that overlap on the gpu.
     "overlap": {"both": ((H, G), 2), "gpusim": ((G, S), 2), "build": ((H,), 3), "render": ((G,), 1)},
+    # A fresh urgent job can always arrive. Aging must still give the low-priority client a turn.
+    "priority": {"batch": ((H,), 1, -1), "urgent": ((H,), 1, 1), "next": ((H,), 1, 1)},
 }
+
+
+def waiting_job(spec, st, order, i):
+    since = NOW - st[i][1] * TICK
+    return {"state": "waiting", "seq": 1 + order.index(i), "since": since,
+            "priority": spec[i][2] if len(spec[i]) > 2 else 0, "strict_at": since + STRICT_TICKS * TICK}
 
 
 def explore(clients):
@@ -68,7 +76,7 @@ def explore(clients):
         c = st[i]
         j = {"pid": i + 1, "slots": [s for s in ab.SLOTS if s in spec[i][0]], "limit_min": spec[i][1]}
         if c[0] == "wait":
-            j.update(state="waiting", seq=1 + order.index(i), since=NOW - c[1] * TICK)
+            j.update(waiting_job(spec, st, order, i))
             if c[2] != "unset":
                 j["blocked_on"] = c[2]
         else:
@@ -132,8 +140,9 @@ def stuck(names, spec, graph, parent):
         if order and all(c[3] for c in st if c[0] == "wait"):
             if not any(c[0] == "run" for c in st):
                 return "jobs wait and nothing runs after: " + trace(parent, (st, order))
-            if st[order[0]][2] is None:
-                return "%s is first in the queue and blocked by the queue after: %s" % (names[order[0]], trace(parent, (st, order)))
+            first = min(order, key=lambda i: ab.queue_key(waiting_job(spec, st, order, i), NOW))
+            if st[first][2] is None:
+                return "%s is first in the queue and blocked by the queue after: %s" % (names[first], trace(parent, (st, order)))
     return None
 
 
@@ -241,6 +250,10 @@ def _no_order(job, others, now):
     return None, {}
 
 
+def _no_aging(job, now):
+    return -job.get("priority", 0), job["seq"]
+
+
 def _no_reservation(job, others, now):
     for j in others:
         if (j["state"] == "waiting" and j.get("seq", 0) < job["seq"] and set(j["slots"]) & set(job["slots"])
@@ -260,6 +273,7 @@ MUTANTS = [
     ("a later job may overtake on the same slot", "queue_block", _no_order, "STARVED"),
     ("a waiter for several slots reserves nothing", "queue_block", _no_reservation, "STARVED"),
     ("running ahead ignores when the holder must end", "bound_for_pass", _pass_without_end, "STARVED"),
+    ("later urgent jobs always outrank an old waiter", "queue_key", _no_aging, "STARVED"),
 ]
 
 
@@ -269,7 +283,7 @@ def self_test():
         real = getattr(ab, name)
         setattr(ab, name, broken)
         try:
-            found = check(list(SCENARIOS), show=False)
+            found = check(["priority"] if name == "queue_key" else list(SCENARIOS), show=False)
         finally:
             setattr(ab, name, real)
         hit = [p for p in found if p.startswith(expect)]

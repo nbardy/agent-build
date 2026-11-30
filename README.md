@@ -40,7 +40,7 @@ agent-build [CLASS ...] [OPTION ...] COMMAND [ARG ...]
 | Class | Slot | For | Hold limit |
 |---|---|---|---:|
 | (none) or `--heavy` | heavy | A full build or test suite. One per machine | 30 min |
-| `--light` | light | One small job, at low priority (`CARGO_BUILD_JOBS` defaults to 4), beside the heavy one | 10 min |
+| `--light` | light | One small job, niced (`CARGO_BUILD_JOBS` defaults to 4), beside the heavy one | 10 min |
 | `--gpu` | gpu | Renders, GPU benchmarks, training | 60 min |
 | `--sim` | sim | One long CPU job, such as a simulation batch, beside builds | 120 min |
 
@@ -52,13 +52,18 @@ Classes combine. The job gets every slot it names, or waits holding none.
 | `--gpu-util PCT` | Declare honest GPU share in `1..100` (implies `--gpu`; `100` = exclusive). |
 | `--cpu PCT` | Declare honest cooperative CPU utilization budget in `0..100` (gated against `AGENT_BUILD_CPU_MAX_UTIL`, default 100). Exports `AGENT_BUILD_CPU_PCT`, `AGENT_BUILD_GPU_PCT`, `AGENT_BUILD_CPU_CORES`. |
 | `--cpu-cores N` | Same as `--cpu`, expressed in logical cores (`100 * N / cpu_count`). |
-| `--max-wait MIN` | Give up after MIN minutes in the queue (default 10). Exit 69; nothing was run. |
+| `--priority high\|normal\|low` | Start in this queue tier (default `normal`). Within a tier, waiters go in sequence order. |
+| `--preemptible` | Allow this command to receive SIGTERM and restart from the beginning. Use for commands that can safely repeat or load their own checkpoint. |
+| `--max-wait MIN` | Give up after MIN minutes in the queue (default 10). Each wait, including a wait to restart, has its own limit. |
 | `--max-minutes N REASON` | Hold the slots up to N minutes instead of the class limit. The reason shows in `--status`. Declare a short limit for a short job: it is what lets the job run ahead of a blocked one (see Order). |
 | `--mem GB` | Memory the job will use. It starts only when that still leaves the free-memory floor. |
 
 | Command | Meaning |
 |---|---|
 | `agent-build --status` | Every slot's holder, age, busy or idle, and limit; the queue in order; available memory. |
+| `agent-build --bump PID [PRIORITY]` | Move a waiter to the front of the specified tier (default `high`) and print its queue position. |
+| `agent-build --demote PID` | Move a waiter to the back at low priority and print its queue position. |
+| `agent-build --preempt [PID] REASON` | Ask a running preemptible job to yield, then automatically restart. With no PID, target the heavy holder. |
 | `agent-build --cancel REASON` | Stop the job holding the heavy slot. |
 | `agent-build --cancel PID REASON` | Stop any job, running or waiting (PIDs are in `--status`). |
 
@@ -66,16 +71,17 @@ Exit status is the command's own, except:
 
 | Status | Meaning | What the caller should do |
 |---:|---|---|
-| 69 | Gave up waiting. Nothing ran. The message names what was in the way | Do other work and retry, or pass `--max-wait` |
+| 69 | Gave up waiting to start or restart. The message names what was in the way | Do other work and retry, or pass `--max-wait` |
 | 75 | The job was cancelled (the reason is printed) or ran past its hold limit | Read the reason. For a long job, declare it with `--max-minutes N REASON` |
 
 ```
 $ agent-build --status
-heavy  held 4m10s by pid 4821, busy now, limit 30m: cargo in /work/app
+heavy  held 4m10s by pid 4821 (50% cpu, priority normal), busy now, limit 30m: cargo in /work/app
 light  free
-gpu    held 51m02s by pid 5170, idle now, limit 90m: nightly render set: python in /work/render
+gpu    held 51m02s by pid 5170 (100% gpu, 5% cpu, priority low, preemptible), cpu idle (normal for GPU work), limit 90m: nightly render set: python in /work/render
 sim    free
-queue 1: pid 6012, waiting 2m31s for heavy+gpu: gpu_timing.sh in /work/app
+queue 1: pid 6012, waiting 2m31s for heavy+gpu (50% cpu, 100% gpu, priority normal (aged to high)): gpu_timing.sh in /work/app
+budget cpu 55%/100% | gpu 100%/100%
 memory 31% available (jobs start above 10%)
 ```
 
@@ -95,6 +101,24 @@ agent-build: stopped pid 5170; it reported your reason to its caller.
 ```
 agent-build: this job was cancelled. Reason given: idle for 20 minutes while holding the GPU (cancelled from /work/app)
 ```
+
+To give a queued render the GPU, bump the render first, then preempt the training
+job that holds it. Use the wrapper PIDs from `--status`.
+
+```sh
+agent-build --bump 6012
+agent-build --preempt 5170 "run the render first"
+```
+
+`--preempt` returns when the request is recorded. The training wrapper sends SIGTERM
+to the command's process group and gives it ten seconds to checkpoint and exit before
+SIGKILL. It releases its slots and rejoins at the back with low priority and the same
+wrapper PID. On admission it launches the original command again, with a fresh hold
+limit. The command is responsible for restoring its checkpoint. Cancellation during
+shutdown or the subsequent wait ends the job with exit 75.
+
+Wrappers started before the upgrade finish under their original rules. Live queue edits
+require a wrapper that reads them, and preemption requires an explicit opt-in at launch.
 
 ## Guidance for agents
 
@@ -126,8 +150,13 @@ chmod +x ~/.local/bin/agent-build
 - **All or nothing.** A job tries its slots in a fixed order without blocking. If any is taken
   it releases the ones it got and tries again shortly. It never holds one shared lock while
   waiting for another.
-- **Order.** Jobs are numbered as they arrive. A later job never takes the slot an earlier
-  waiter is blocked on, so each slot is first in, first out. An earlier waiter that needs
+- **Order.** Waiters are ordered by priority, then sequence. A waiter's aging delay defaults
+  to `AGENT_BUILD_STRICT_AFTER` seconds. Once aged, it competes at high priority with its
+  existing sequence, so fresh urgent arrivals cannot starve it. When callers set different
+  delays, a new waiter's aging deadline respects the places ahead of it in its tier. A job
+  joining at the back at low priority respects all current waiters. A bump or demotion assigns a new sequence and
+  restarts priority aging. A later waiter in this order yields the slot an earlier
+  waiter is blocked on. An earlier waiter that needs
   several slots leaves its other slots open to later jobs for its first two minutes
   (`AGENT_BUILD_STRICT_AFTER`, seconds); after that it reserves all of them, so it cannot be
   starved and free slots are not frozen behind it either.
@@ -162,7 +191,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | One holder per slot | `flock(2)` on the slot file, or the guarded PID file | `test.sh`: the second job starts after the first ends |
 | A job holds all its slots or none | `try_all` releases what it took on any miss | `test.sh`: a job waiting for heavy+gpu holds neither |
 | No stale lock | the kernel drops the lock when the wrapper exits | `test.sh`: the slot is free after a cancel |
-| First come, first served on each slot | `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test.sh`: first in, first out |
+| Priority order with FIFO ties and protection for old waiters | `queue_key` and `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test_controls.py`: status order and actual starts |
 | A job that needs several slots is not starved | `queue_block`: it reserves all its slots after `AGENT_BUILD_STRICT_AFTER` | `check_queue.py`: STARVED |
 | Running ahead lengthens nobody's worst wait | `bound_for_pass`: the passing job's limit ends before the holder's | `check_queue.py`: STARVED and WORST WAIT |
 | The queue never stops with jobs waiting | `queue_block` only ever defers to an earlier job | `check_queue.py`: STUCK |
@@ -173,7 +202,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | A slot held through another tool is bounded | ❌ its limit is reported in `--status`, not enforced | |
 | A job stays inside its slot | ❌ if the wrapper is killed with SIGKILL the job runs on, unlocked | |
 | Memory stays above the floor while jobs run | ❌ checked only when a job starts | |
-| Reading the queue and taking the locks is one step | ❌ they are two; `check_queue.py` treats them as one | |
+| Live edits and admissions agree on queue order | `budget.guard` covers queue edits, the admission check, and publishing the result | `test_controls.py`: bump, demote, and re-queue |
 
 ## Settings
 
@@ -227,8 +256,9 @@ lock.
 ### Can anything get stuck?
 
 ```sh
-./check_queue.py              # every state of three small queues
-./check_queue.py --self-test  # three deliberately broken rules; each must be caught
+./check_queue.py              # every state of four small queues
+./check_queue.py --self-test  # four deliberately broken rules; each must be caught
+python3 test_controls.py     # real wrappers, checkpoint and restart, TERM-to-KILL escalation
 ```
 
 The ordering rule is one pure function, `queue_block`. `check_queue.py` imports that function from
