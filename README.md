@@ -6,8 +6,10 @@ work at once. Put it in front of anything heavy and say what the job needs:
 ```sh
 agent-build cargo build --release              # a full build or test suite
 agent-build --light cargo check -p parser      # a small check; runs beside a full build
-agent-build --gpu python render_batch.py       # the GPU
-agent-build --sim ./balance_batch --minutes 45 # one long CPU job, beside builds
+agent-build --gpu python render_batch.py       # exclusive GPU (benchmarks, 4K hero renders)
+agent-build --gpu-share --cpu 20 python train.py # shared GPU (50%) + honest 20% CPU budget
+agent-build --gpu-util 40 --cpu 25 ./render.sh # run alongside another shared GPU job (40%+50%<=100%)
+agent-build --sim --cpu 60 ./balance_batch     # long CPU job declaring 60% CPU budget
 agent-build --gpu --heavy ./gpu_timing.sh      # a quiet GPU and no build running
 ```
 
@@ -46,6 +48,10 @@ Classes combine. The job gets every slot it names, or waits holding none.
 
 | Option | Meaning |
 |---|---|
+| `--gpu-share` | Share the GPU (shorthand for `--gpu --gpu-util 50`). Runs alongside another shared GPU job when total declared GPU% $\le$ `AGENT_BUILD_GPU_MAX_UTIL` (default 100) and free memory $\ge$ `AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT` (default 20%). Never use for throughput/timing benchmarks. |
+| `--gpu-util PCT` | Declare honest GPU share in `1..100` (implies `--gpu`; `100` = exclusive). |
+| `--cpu PCT` | Declare honest cooperative CPU utilization budget in `0..100` (gated against `AGENT_BUILD_CPU_MAX_UTIL`, default 100). Exports `AGENT_BUILD_CPU_PCT`, `AGENT_BUILD_GPU_PCT`, `AGENT_BUILD_CPU_CORES`. |
+| `--cpu-cores N` | Same as `--cpu`, expressed in logical cores (`100 * N / cpu_count`). |
 | `--max-wait MIN` | Give up after MIN minutes in the queue (default 10). Exit 69; nothing was run. |
 | `--max-minutes N REASON` | Hold the slots up to N minutes instead of the class limit. The reason shows in `--status`. Declare a short limit for a short job: it is what lets the job run ahead of a blocked one (see Order). |
 | `--mem GB` | Memory the job will use. It starts only when that still leaves the free-memory floor. |
