@@ -158,6 +158,33 @@ sleep 0.4
 wait
 "$ab" --gpu true; check "a dead PID in the file does not" "$?" 0
 
+# Catches: shared GPU jobs blocking each other or failing to exclude/wait for exclusive GPU jobs.
+unset AGENT_BUILD_GPU_PIDFILE AGENT_BUILD_GPU_ENV
+"$ab" --gpu-share sleep 6 &
+sleep 0.5
+t0=$SECONDS; "$ab" --gpu-share true; check "two --gpu-share (50%+50%) jobs run concurrently" "$((SECONDS - t0 < 2))" 1
+"$ab" --gpu --max-wait 0.02 true 2>/dev/null; check "exclusive --gpu waits while --gpu-share is running" "$?" 69
+"$ab" --gpu-util 60 --max-wait 0.02 true 2>/dev/null; check "50%+60% gpu exceeds 100% max util" "$?" 69
+st="$("$ab" --status)"
+has "status shows shared gpu and cpu budget" "$st" "budget cpu"
+has "status shows gpu share percentage" "$st" "50% gpu"
+wait
+
+"$ab" --gpu sleep 4 &
+sleep 0.5
+"$ab" --gpu-share --max-wait 0.02 true 2>/dev/null; check "--gpu-share waits while exclusive --gpu is running" "$?" 69
+wait
+
+# Catches: honest cooperative --cpu budget failing to gate over-committed CPU or blocking within-budget jobs.
+"$ab" --sim --cpu 60 sleep 6 &
+sleep 0.5
+t0=$SECONDS; "$ab" --light --cpu 40 true; check "60%+40% cpu runs concurrently within 100% budget" "$((SECONDS - t0 < 2))" 1
+"$ab" --heavy --cpu 50 --max-wait 0.02 true 2>"$T/cpu.err"; check "60%+50% cpu waits when over 100% budget" "$?" 69
+has "cpu waiter is told it was cpu budget" "$(cat "$T/cpu.err")" "cpu budget"
+out="$("$ab" --light --cpu 35 sh -c 'echo "$AGENT_BUILD_CPU_PCT:$AGENT_BUILD_GPU_PCT"')"
+check "child env receives honest declared cpu/gpu pct" "$out" "35:0"
+wait
+
 # Catches: an ordering rule under which some job can wait for ever or the queue can stop, in any
 # small queue (check_queue.py visits every state), and a checker that would not notice one.
 python3 "$here/check_queue.py" >"$T/model.out" 2>&1; check "no small queue gets stuck, starves a job or lengthens a worst wait" "$?" 0

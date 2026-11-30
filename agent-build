@@ -12,6 +12,10 @@
       --heavy   name the heavy slot explicitly, to combine it: --gpu --heavy
 
   Options:
+      --gpu-share              share the GPU (shorthand for --gpu --gpu-util 50)
+      --gpu-util PCT           declared GPU share in 1..100 (default 100 = exclusive; implies --gpu)
+      --cpu PCT                declared CPU budget in 0..100 (honest cooperative cap; default by class)
+      --cpu-cores N            same as --cpu, expressed in cores (converted via host CPU count)
       --mem GB                 memory the job will use; it starts only when that leaves the floor free
       --max-wait MIN           give up after MIN minutes in the queue (default 10): exit 69
       --max-minutes N REASON   hold the slots up to N minutes instead of the class limit
@@ -207,8 +211,103 @@ class PidLock:
         return {"holder": pid, "owner": pid, "since": int(time.time() - age), "label": ps_field(pid, "command")[:120]}
 
 
-def lock_for(d, slot):
-    return PidLock(d, GPU_PIDFILE) if slot == GPU and GPU_PIDFILE else FileLock(d, slot)
+class SharedGpuLock:
+    """Cooperative shared/exclusive GPU lock backed by flock(slot.gpu) + optional foreign PID file.
+
+    Shared callers (gpu_pct < 100) hold LOCK_SH so multiple jobs can share Metal within gpu_max_util(),
+    while exclusive callers (gpu_pct >= 100) hold LOCK_EX. When AGENT_BUILD_GPU_PIDFILE is set,
+    foreign PID holders still exclude everyone and shared jobs keep the PID file populated until
+    the last shared holder exits.
+    """
+
+    def __init__(self, d, pidfile, gpu_pct):
+        self.d, self.pidfile, self.gpu_pct = d, pidfile, float(gpu_pct)
+        self.exclusive = self.gpu_pct >= 100.0
+        self.fd = None
+
+    def _pid_owner(self):
+        if not self.pidfile:
+            return None
+        try:
+            with open(self.pidfile) as f:
+                pid = int(f.readline().strip() or 0)
+        except (OSError, ValueError):
+            return None
+        return pid if pid > 0 and alive(pid) else None
+
+    def _foreign_holder(self, running_gpu):
+        owner = self._pid_owner()
+        if owner is None:
+            return None
+        ours = {j["pid"] for j in running_gpu}
+        if owner in ours or owner == os.getpid():
+            return None
+        return owner
+
+    def try_take_with_budget(self, running_gpu):
+        if self._foreign_holder(running_gpu) is not None:
+            return False
+        used = sum(job_gpu_pct(j) for j in running_gpu)
+        if self.exclusive and used > 0:
+            return False
+        if not self.exclusive and (any(job_gpu_pct(j) >= 100.0 for j in running_gpu) or used + self.gpu_pct > gpu_max_util() + 1e-6):
+            return False
+        fd = os.open(os.path.join(self.d, "slot." + GPU), os.O_RDWR | os.O_CREAT, 0o644)
+        mode = fcntl.LOCK_EX if self.exclusive else fcntl.LOCK_SH
+        try:
+            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+        self.fd = fd
+        if self.pidfile:
+            if self.exclusive or self._pid_owner() is None:
+                write_atomic(self.pidfile, "%d\n" % os.getpid())
+        return True
+
+    def try_take(self):
+        return self.try_take_with_budget([j for j in jobs(self.d) if j["state"] == "running" and GPU in j["slots"]])
+
+    def release(self):
+        if self.fd is None:
+            return
+        os.close(self.fd)
+        self.fd = None
+        if self.pidfile:
+            with open(self.pidfile + ".guard", "a") as guard:
+                fcntl.flock(guard, fcntl.LOCK_EX)
+                if self._pid_owner() == os.getpid():
+                    rem = [j["pid"] for j in jobs(self.d)
+                           if j["state"] == "running" and GPU in j["slots"] and j["pid"] != os.getpid()]
+                    if rem:
+                        write_atomic(self.pidfile, "%d\n" % rem[0])
+                    else:
+                        try:
+                            os.unlink(self.pidfile)
+                        except OSError:
+                            pass
+
+    def holder(self):
+        running = [j for j in jobs(self.d) if j["state"] == "running" and GPU in j["slots"]]
+        if running:
+            j = running[0]
+            return {"holder": j["pid"], "owner": j["pid"], "since": j["since"], "label": j["label"]}
+        owner = self._pid_owner()
+        if owner is not None:
+            info = read_info(self.d, GPU)
+            if info and info["holder"] == owner:
+                return info
+            age = clock_seconds(ps_field(owner, "etime") or "0")
+            return {"holder": owner, "owner": owner, "since": int(time.time() - age), "label": ps_field(owner, "command")[:120]}
+        # Fall back to flock probe in case a legacy FileLock holder has no job record.
+        probe = FileLock(self.d, GPU)
+        return probe.holder()
+
+
+def lock_for(d, slot, gpu_pct=100.0):
+    if slot == GPU:
+        return SharedGpuLock(d, GPU_PIDFILE, gpu_pct)
+    return FileLock(d, slot)
 
 
 def held_above(d):
@@ -222,10 +321,15 @@ def held_above(d):
     if GPU_VAR:
         claims.append((os.environ.get(GPU_VAR, ""), GPU))
     out = set()
+    live_running = [j for j in jobs(d) if j["state"] == "running"]
     for pid, slot in claims:
         if slot in SLOTS and pid.isdigit() and alive(int(pid)):
+            p_int = int(pid)
+            if any(j["pid"] == p_int and slot in j["slots"] for j in live_running):
+                out.add(slot)
+                continue
             h = lock_for(d, slot).holder()
-            if h and h.get("holder") == int(pid):
+            if h and h.get("holder") == p_int:
                 out.add(slot)
     return out
 
@@ -281,6 +385,51 @@ def strict_after_s():
 
 def floor_pct():
     return float(os.environ.get("AGENT_BUILD_MIN_FREE_PCT", "10"))
+
+
+def gpu_share_floor_pct():
+    return float(os.environ.get("AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT", str(max(20.0, floor_pct()))))
+
+
+def gpu_max_util():
+    return float(os.environ.get("AGENT_BUILD_GPU_MAX_UTIL", "100"))
+
+
+def cpu_max_util():
+    return float(os.environ.get("AGENT_BUILD_CPU_MAX_UTIL", "100"))
+
+
+def default_cpu_pct(slots):
+    # Defaults sum to 100% across all four independent classes (heavy+sim+light+gpu)
+    # so legacy callers retain full class concurrency while honest --cpu overrides gate utilization.
+    # Combining --gpu with a CPU class (--heavy/--sim/--light) does not add extra CPU over that class.
+    cpu_slots = [s for s in slots if s != GPU]
+    if not cpu_slots:
+        return 5.0
+    per = {HEAVY: 50.0, SIM: 35.0, LIGHT: 10.0}
+    return min(100.0, sum(per[s] for s in cpu_slots if s in per))
+
+
+def job_gpu_pct(j):
+    if GPU not in j.get("slots", ()):
+        return 0.0
+    v = j.get("gpu_pct")
+    return 100.0 if v is None else float(v)
+
+
+def job_cpu_pct(j):
+    v = j.get("cpu_pct")
+    return default_cpu_pct(j.get("slots", ())) if v is None else float(v)
+
+
+def pct(text, what, lo=0.0, hi=100.0):
+    try:
+        v = float(text)
+    except ValueError:
+        v = -1.0
+    if not (lo <= v <= hi):
+        raise SystemExit("agent-build: %s must be in [%g, %g], got %r" % (what, lo, hi, text))
+    return v
 
 
 def pass_max_min():
@@ -381,7 +530,7 @@ class Stop(Exception):
     """A stop signal arrived while this job was still waiting for its slots."""
 
 
-def run(want, cmd, mem_gb, max_wait_min, declared):
+def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None):
     d = state_dir()
     if os.environ.get("AGENT_BUILD", "on") == "off":
         os.execvp(cmd[0], cmd)
@@ -392,6 +541,8 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
     me = os.getpid()
     lim = limits()
     limit_min, reason = declared if declared else (min(lim[s] for s in need), None)
+    eff_gpu_pct = float(gpu_pct) if GPU in need else 0.0
+    eff_cpu_pct = default_cpu_pct(need) if cpu_pct is None else float(cpu_pct)
     label = "%s in %s" % (os.path.basename(cmd[0]), os.getcwd())
     job_path = os.path.join(d, "job.%d" % me)
     cancel_path = os.path.join(d, "cancel.%d" % me)
@@ -401,8 +552,9 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
     # stopped at its 20 minute limit after 20 seconds of work.
     asked_awake = time.monotonic()
     job = {"pid": me, "seq": next_seq(d), "slots": need, "state": "waiting", "since": int(asked), "label": label,
-           "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason}
-    locks = {s: lock_for(d, s) for s in need}
+           "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason,
+           "gpu_pct": eff_gpu_pct, "cpu_pct": eff_cpu_pct}
+    locks = {s: lock_for(d, s, eff_gpu_pct) for s in need}
     child = [None]
     stopped = [0]
     over_limit = [False]
@@ -444,36 +596,68 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
         return code
 
     def try_all():
-        """Take every slot or none. Returns None when held, else what is in the way."""
-        others = jobs(d)
-        waiter, ahead_of = queue_block(job, others, time.time())
-        if waiter is not None:
-            return ("queue", waiter)
-        mem = memory()
-        if mem:
-            recent = sum(j.get("mem_gb") or 0 for j in others if j["state"] == "running" and time.time() - j["since"] < 60)
-            left = mem[0] - (recent + (mem_gb or 0)) * 2 ** 30
-            if left < floor_pct() / 100 * mem[1]:
-                return ("memory", 100.0 * mem[0] / mem[1])
-        taken = []
-        for s in need:
-            if locks[s].try_take():
-                taken.append(s)
-            else:
-                # Never keep one shared lock while blocked on another.
-                for t in taken:
-                    locks[t].release()
-                return ("slot", s)
-        passed.clear()
-        passed.update(ahead_of)
-        return None
+        """Take every slot or none atomically under budget.guard. Returns None when held, else what is in the way."""
+        with open(os.path.join(d, "budget.guard"), "a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            others = [j for j in jobs(d) if j["pid"] != me]
+            now = time.time()
+            waiter, ahead_of = queue_block(job, others, now)
+            if waiter is not None:
+                return ("queue", waiter)
+            running = [j for j in others if j["state"] == "running"]
+            running_gpu = [j for j in running if GPU in j["slots"]]
+            # Memory floor (tighter floor when sharing the GPU concurrently with another running GPU job).
+            sharing_gpu = GPU in need and eff_gpu_pct < 100.0 and bool(running_gpu)
+            min_mem_pct = gpu_share_floor_pct() if sharing_gpu else floor_pct()
+            mem = memory()
+            if mem:
+                recent = sum(j.get("mem_gb") or 0 for j in running if now - j["since"] < 60)
+                left = mem[0] - (recent + (mem_gb or 0)) * 2 ** 30
+                if left < min_mem_pct / 100 * mem[1]:
+                    return ("memory", (100.0 * mem[0] / mem[1], min_mem_pct))
+            taken = []
+            for s in need:
+                ok = locks[s].try_take_with_budget(running_gpu) if s == GPU else locks[s].try_take()
+                if ok:
+                    taken.append(s)
+                else:
+                    # Never keep one shared lock while blocked on another.
+                    for t in taken:
+                        locks[t].release()
+                    return ("slot", s)
+            # Cooperative CPU budget check (checked after slot availability so slot-blocked jobs
+            # accurately report blocked_on=<slot> and enable pass-ahead on their free slots).
+            if eff_cpu_pct > 0:
+                cpu_block = None
+                for j in others:
+                    if (j["state"] == "waiting" and j.get("seq", 0) < job["seq"]
+                            and j.get("blocked_on") == "cpu" and now - j["since"] >= strict_after_s()):
+                        cpu_block = ("queue", j)
+                        break
+                if cpu_block is None:
+                    used_cpu = sum(job_cpu_pct(j) for j in running)
+                    max_cpu = cpu_max_util()
+                    if used_cpu > 0 and used_cpu + eff_cpu_pct > max_cpu + 1e-6:
+                        cpu_block = ("cpu", (used_cpu, max_cpu))
+                if cpu_block is not None:
+                    for t in taken:
+                        locks[t].release()
+                    return cpu_block
+            # Mark running BEFORE releasing budget.guard so another concurrent waiter sees our gpu_pct/cpu_pct!
+            job.update(state="running", since=int(now), blocked_on=None)
+            write_atomic(job_path, json.dumps(job))
+            passed.clear()
+            passed.update(ahead_of)
+            return None
 
     def describe(block, busy=None):
         kind, what = block
         if kind == "queue":
             return "pid %d, which is ahead in the queue for %s (%s)" % (what["pid"], names(what["slots"]), what["label"])
+        if kind == "cpu":
+            return "cpu budget: %.0f%% used + %.0f%% requested exceeds %.0f%% max" % (what[0], eff_cpu_pct, what[1])
         if kind == "memory":
-            return "memory: %.0f%% is available and the floor is %.0f%%" % (what, floor_pct())
+            return "memory: %.0f%% is available and the floor is %.0f%%" % (what[0], what[1])
         h = locks[what].holder()
         if not h:
             return "the %s slot" % NAMES[what]
@@ -512,7 +696,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
                     "agent-build: it gives up after %g minutes (--max-wait MIN). See the queue with "
                     "`agent-build --status`.\n" % (describe(block, busy), max_wait_min))
                 announced = True
-            on = block[1] if block[0] == "slot" else None
+            on = block[1] if block[0] == "slot" else ("cpu" if block[0] == "cpu" else None)
             if job.get("blocked_on") != on:
                 job["blocked_on"] = on
                 write_atomic(job_path, json.dumps(job))
@@ -543,6 +727,10 @@ def run(want, cmd, mem_gb, max_wait_min, declared):
 
     env = dict(os.environ)
     env[OWN_VAR] = ";".join(filter(None, [os.environ.get(OWN_VAR, ""), "%d:%s" % (me, ",".join(need))]))
+    env["AGENT_BUILD_CPU_PCT"] = "%g" % eff_cpu_pct
+    env["AGENT_BUILD_GPU_PCT"] = "%g" % eff_gpu_pct
+    ncpu = os.cpu_count() or 1
+    env["AGENT_BUILD_CPU_CORES"] = str(max(1, int(round(ncpu * eff_cpu_pct / 100.0))))
     if COMPAT_VAR and (HEAVY in need or LIGHT in need):
         env[COMPAT_VAR] = "%d:%s" % (me, HEAVY if HEAVY in need else LIGHT)
     if GPU_VAR and GPU in need:
@@ -617,9 +805,11 @@ def status():
     d = state_dir()
     live = jobs(d)
     ours = {j["pid"]: j for j in live}
+    running = [j for j in live if j["state"] == "running"]
     lim = limits()
     held = {s: lock_for(d, s).holder() for s in SLOTS}
-    owners = sorted({h["owner"] for h in held.values() if h})
+    gpu_holders = [j for j in running if GPU in j["slots"]]
+    owners = sorted({h["owner"] for h in held.values() if h} | {j["pid"] for j in gpu_holders})
     before = {p: cpu_seconds(p) for p in owners}
     if owners:
         time.sleep(1.0)
@@ -628,6 +818,19 @@ def status():
     # the gpu slot an idle CPU is reported as exactly that, not as an idle job.
     label = lambda slot, pid: "cpu idle (normal for GPU work)" if slot == GPU and busy[pid] == "idle" else busy[pid] + " now"
     for s in SLOTS:
+        if s == GPU and gpu_holders:
+            for idx, j in enumerate(gpu_holders):
+                pid = j["pid"]
+                limit = j.get("limit_min", lim[s])
+                note = "limit %gm%s" % (limit, ": " + j["reason"] if j.get("reason") else "")
+                if j.get("ahead_of"):
+                    note += " (ahead of pid %s)" % ", ".join(str(p) for p in j["ahead_of"])
+                if time.time() - j["since"] > limit * 60:
+                    note = "OVER its limit of %gm" % limit
+                res = "%.0f%% gpu, %.0f%% cpu" % (job_gpu_pct(j), job_cpu_pct(j))
+                prefix = "%-6s" % NAMES[s] if idx == 0 else "      "
+                print("%s held %s by pid %d (%s), %s, %s: %s" % (prefix, ago(j["since"]), pid, res, label(s, pid), note, j["label"]))
+            continue
         h = held[s]
         if h is None:
             print("%-6s free" % NAMES[s])
@@ -641,10 +844,15 @@ def status():
                 note += " (ahead of pid %s)" % ", ".join(str(p) for p in j["ahead_of"])
             if time.time() - h["since"] > limit * 60:
                 note = "OVER its limit of %gm%s" % (limit, "" if j else " (held through another tool, which does not enforce it)")
-            print("%-6s held %s by pid %d, %s, %s: %s" % (NAMES[s], ago(h["since"]), h["owner"], label(s, h["owner"]), note, h["label"]))
+            cpu_s = " (%.0f%% cpu)" % job_cpu_pct(j) if j else ""
+            print("%-6s held %s by pid %d%s, %s, %s: %s" % (NAMES[s], ago(h["since"]), h["owner"], cpu_s, label(s, h["owner"]), note, h["label"]))
     waiting = [j for j in live if j["state"] == "waiting"]
     for n, j in enumerate(waiting, 1):
-        print("queue %d: pid %d, waiting %s for %s: %s" % (n, j["pid"], ago(j["since"]), names(j["slots"]), j["label"]))
+        res = " (%.0f%% cpu%s)" % (job_cpu_pct(j), ", %.0f%% gpu" % job_gpu_pct(j) if GPU in j["slots"] else "")
+        print("queue %d: pid %d, waiting %s for %s%s: %s" % (n, j["pid"], ago(j["since"]), names(j["slots"]), res, j["label"]))
+    used_cpu = sum(job_cpu_pct(j) for j in running)
+    used_gpu = sum(job_gpu_pct(j) for j in gpu_holders) if gpu_holders else (100.0 if held[GPU] else 0.0)
+    print("budget cpu %.0f%%/%.0f%% | gpu %.0f%%/%.0f%%" % (used_cpu, cpu_max_util(), used_gpu, gpu_max_util()))
     mem = memory()
     if mem:
         print("memory %.0f%% available (jobs start above %.0f%%)" % (100.0 * mem[0] / mem[1], floor_pct()))
@@ -689,8 +897,9 @@ def cancel(args):
     return 0
 
 
-USAGE = ("usage: agent-build [--light] [--gpu] [--sim] [--heavy] [--mem GB] [--max-wait MIN] "
-         "[--max-minutes N REASON] COMMAND [ARG ...]\n       agent-build --status | --cancel [PID] REASON | --help\n")
+USAGE = ("usage: agent-build [--light] [--gpu] [--gpu-share] [--gpu-util PCT] [--sim] [--heavy] "
+         "[--cpu PCT] [--cpu-cores N] [--mem GB] [--max-wait MIN] [--max-minutes N REASON] COMMAND [ARG ...]\n"
+         "       agent-build --status | --cancel [PID] REASON | --help\n")
 
 
 def main(argv):
@@ -701,7 +910,7 @@ def main(argv):
         return status()
     if argv[0] == "--cancel":
         return cancel(argv[1:])
-    want, mem_gb, declared = set(), None, None
+    want, mem_gb, declared, gpu_pct, cpu_pct = set(), None, None, 100.0, None
     max_wait = minutes(os.environ.get("AGENT_BUILD_MAX_WAIT", "10"), "AGENT_BUILD_MAX_WAIT")
     i = 0
     try:
@@ -713,6 +922,23 @@ def main(argv):
             if opt[2:] in IDS:
                 want.add(IDS[opt[2:]])
                 i += 1
+            elif opt == "--gpu-share":
+                want.add(GPU)
+                gpu_pct = 50.0
+                i += 1
+            elif opt == "--gpu-util":
+                want.add(GPU)
+                gpu_pct = pct(argv[i + 1], "--gpu-util", lo=1.0, hi=100.0)
+                i += 2
+            elif opt == "--cpu":
+                cpu_pct = pct(argv[i + 1], "--cpu", lo=0.0, hi=100.0)
+                i += 2
+            elif opt == "--cpu-cores":
+                cores = float(argv[i + 1])
+                if cores < 0:
+                    raise ValueError
+                cpu_pct = min(100.0, 100.0 * cores / max(1, os.cpu_count() or 1))
+                i += 2
             elif opt == "--mem":
                 mem_gb = float(argv[i + 1])
                 i += 2
@@ -732,7 +958,7 @@ def main(argv):
     if i >= len(argv):
         sys.stderr.write(USAGE)
         return 2
-    return run(want or {HEAVY}, argv[i:], mem_gb, max_wait, declared)
+    return run(want or {HEAVY}, argv[i:], mem_gb, max_wait, declared, gpu_pct=gpu_pct, cpu_pct=cpu_pct)
 
 
 if __name__ == "__main__":
