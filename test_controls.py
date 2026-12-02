@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
-"""Exercise live queue edits and preemption with real wrappers in a private queue."""
+"""Exercise scheduling controls with real wrappers in private queues."""
 import fcntl
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 import json
 import os
 from pathlib import Path
+import plistlib
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 AB = Path(__file__).resolve().with_name("agent-build")
+loader = SourceFileLoader("agent_build", str(AB))
+ab = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(ab)
 HOLD = """
 from pathlib import Path
 import sys, time
@@ -57,7 +64,8 @@ class Controls(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.d = Path(tmp.name)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BUILD")}
-        self.env.update(AGENT_BUILD_DIR=tmp.name, AGENT_BUILD_MIN_FREE_PCT="0")
+        self.env.update(AGENT_BUILD_DIR=tmp.name, AGENT_BUILD_MIN_FREE_PCT="0",
+                        AGENT_BUILD_TEST_GPU_HW="device=2,renderer=1,tiler=1,in_use_gb=3.2")
         self.children = []
         self.addCleanup(self.stop_children)
 
@@ -94,6 +102,156 @@ class Controls(unittest.TestCase):
 
     def ready(self, name):
         until((self.d / (name + ".ready")).exists)
+
+    def hold(self, name, *args):
+        proc = self.start(*args, sys.executable, "-c", HOLD, name)
+        self.ready(name)
+        return proc
+
+    def release(self, name, proc):
+        (self.d / (name + ".done")).touch()
+        self.assertEqual(proc.wait(timeout=20), 0, proc.stderr.read() if proc.poll() is not None else "")
+
+    def fill_shared_gpu(self):
+        self.env["AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT"] = "0"
+        self.hold("train-a", "--gpu-share")
+        self.hold("train-b", "--gpu-share")
+
+    def test_gpu_telemetry(self):
+        self.env["AGENT_BUILD_TEST_GPU_HW"] = "device=37,renderer=3,tiler=4,in_use_gb=3.2"
+        self.assertIn("gpu hardware: 37% device, 3% renderer, 3.2 GiB in use", self.ctl("--status"))
+        data = {"Device Utilization %": 83, "Renderer Utilization %": 20,
+                "Tiler Utilization %": 29, "In use system memory": 8192}
+        payload = plistlib.dumps([{}, {"PerformanceStatistics": dict(data, **{"Device Utilization %": 2})},
+                                  {"PerformanceStatistics": data}])
+        with patch.dict(os.environ, {}, clear=True), patch.object(ab.sys, "platform", "darwin"):
+            with patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=payload)) as probe:
+                self.assertEqual(ab.gpu_hw_stats(), {"device_pct": 83, "renderer_pct": 20,
+                                                   "tiler_pct": 29, "in_use_bytes": 8192})
+                self.assertEqual(probe.call_args.args[0], ["ioreg", "-a", "-r", "-d", "1", "-w", "0", "-c", "IOAccelerator"])
+            with patch.object(ab.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertIsNone(ab.gpu_hw_stats())
+            with patch.object(ab.subprocess, "run", side_effect=subprocess.TimeoutExpired("ioreg", .25)):
+                self.assertIsNone(ab.gpu_hw_stats())
+            with patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=b"<plist>")):
+                self.assertIsNone(ab.gpu_hw_stats())
+        with patch.dict(os.environ, {}, clear=True), patch.object(ab.sys, "platform", "linux"):
+            self.assertIsNone(ab.gpu_hw_stats())
+
+    def test_burst_uses_hardware_headroom_ahead_of_aged_training(self):
+        self.env.update(AGENT_BUILD_STRICT_AFTER="0", AGENT_BUILD_TEST_GPU_HW="device=37")
+        self.fill_shared_gpu()
+        queued = self.start("--gpu-share", "true")
+        until(lambda: self.record(queued, "waiting").get("blocked_on") == "gpu")
+        burst = self.hold("render", "--gpu-burst", "--max-wait", "0")
+        self.assertEqual(self.record(burst, "running")["limit_min"], 1.5)
+        status = self.ctl("--status")
+        self.assertIn("gpu 110%/100%", status)
+        self.assertIn("priority normal (aged to high)", status)
+        self.release("render", burst)
+
+    def test_burst_waits_for_busy_or_unavailable_hardware_at_full_budget(self):
+        self.fill_shared_gpu()
+        self.env["AGENT_BUILD_TEST_GPU_HW"] = "device=96"
+        self.assertIn("gpu hardware busy: 96% device util > 85% burst ceiling",
+                      self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+        self.env["AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT"] = "96"
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.env["AGENT_BUILD_TEST_GPU_HW"] = ""
+        self.assertIn("gpu hardware telemetry unavailable",
+                      self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+
+    def test_burst_with_declared_headroom_skips_hardware_gate(self):
+        self.env["AGENT_BUILD_TEST_GPU_HW"] = "device=96"
+        self.hold("train", "--gpu-util", "80")
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.ctl("--gpu-burst", "--gpu-util", "25", "--max-wait", "0", "true", code=69)
+
+    def test_burst_enforces_memory_floor_and_reservations(self):
+        self.fill_shared_gpu()
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "101"
+        self.assertIn("memory:", self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "0"
+        self.assertIn("memory:", self.ctl("--gpu-burst", "--mem", "1000000", "--max-wait", "0", "true", code=69))
+
+    def test_burst_waits_for_exclusive_gpu(self):
+        self.hold("exclusive", "--gpu")
+        self.assertIn("gpu slot", self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+
+    def test_bursts_serialize_and_block_exclusive_gpu(self):
+        first = self.hold("first", "--gpu-burst")
+        second = self.start("--gpu-burst", sys.executable, "-c", HOLD, "second")
+        until(lambda: self.record(second, "waiting").get("blocked_on") == "gpu")
+        self.assertFalse((self.d / "second.ready").exists())
+        self.ctl("--gpu", "--max-wait", "0", "true", code=69)
+        self.release("first", first)
+        self.ready("second")
+        self.release("second", second)
+
+    def test_burst_hold_limit(self):
+        self.assertIn("up to 5", self.ctl("--gpu-burst", "--max-minutes", "5.1", "too long", "true", code=2))
+        self.assertIn("its limit", self.ctl("--gpu-burst", "--max-minutes", ".003", "short",
+                                           "sleep", "10", code=75))
+
+    def test_zero_contention_excludes_every_class_and_records_wall_time(self):
+        self.env["AGENT_BUILD_GPU_SETTLE_S"] = "0"
+        path = self.d / "timing.json"
+        bench = self.hold("bench", "--zero-contention", "--timing-json", str(path))
+        job = self.record(bench, "running")
+        self.assertEqual(set(job["slots"]), {"0", "light", "sim", "gpu"})
+        self.assertEqual(job["gpu_pct"], 100)
+        started = time.monotonic()
+        for opt in ("--heavy", "--light", "--sim", "--gpu", "--gpu-share", "--gpu-burst", "--zero-contention"):
+            with self.subTest(option=opt):
+                self.ctl(opt, "--max-wait", "0", "true", code=69)
+        elapsed = time.monotonic() - started
+        (self.d / "bench.done").touch()
+        self.assertEqual(bench.wait(timeout=20), 0)
+        self.assertIn("contended=false hw_gpu_before=2% hw_gpu_after=2%", bench.stderr.read())
+        timing = json.loads(path.read_text())
+        self.assertGreaterEqual(timing["wall_s"], elapsed)
+        self.assertLess(timing["wall_s"], time.monotonic() - started + 3)
+        self.assertFalse(timing["contended"])
+        self.assertEqual(timing["external_gpu_before_pct"], 2)
+        self.assertEqual(timing["overlapping_pids"], [])
+        for phase in ("before", "after"):
+            self.assertEqual(timing[phase]["gpu"]["device_pct"], 2)
+            self.assertGreater(timing[phase]["memory"]["total_bytes"], 0)
+            self.assertGreaterEqual(timing[phase]["memory"]["available_bytes"], 0)
+
+    def test_waiting_zero_contention_drains_slots_ahead_of_burst(self):
+        first = self.hold("first", "--gpu")
+        burst = self.start("--gpu-burst", "--priority", "high", "true")
+        self.record(burst, "waiting")
+        bench = self.start("--zero-contention", "--priority", "low", sys.executable, "-c", HOLD, "bench")
+        self.record(bench, "waiting")
+        self.ctl("--light", "--priority", "high", "--max-wait", "0", "true", code=69)
+        self.release("first", first)
+        self.ready("bench")
+        self.record(burst, "waiting")
+        self.release("bench", bench)
+        self.assertEqual(burst.wait(timeout=20), 0)
+
+    def test_zero_contention_reports_pre_start_load_and_unavailable_telemetry(self):
+        self.env.update(AGENT_BUILD_TEST_GPU_HW="device=31", AGENT_BUILD_GPU_SETTLE_S=".15")
+        started = time.monotonic()
+        result = self.ctl("--zero-contention", "--timing-json", "timing.json", "true")
+        self.assertGreaterEqual(time.monotonic() - started, .15)
+        self.assertIn("contended=true hw_gpu_before=31% hw_gpu_after=31%", result)
+        timing = json.loads((self.d / "timing.json").read_text())
+        self.assertTrue(timing["contended"])
+        self.assertEqual(timing["external_gpu_before_pct"], 31)
+        self.env["AGENT_BUILD_TEST_GPU_HW"] = ""
+        self.assertIn("hw_gpu_before=unavailable hw_gpu_after=unavailable", self.ctl("--zero-contention", "true"))
+
+    def test_zero_contention_reports_observed_overlap(self):
+        bench = self.hold("bench", "--zero-contention", "--timing-json", "timing.json")
+        # Simulate a live holder that bypassed slot locking, to exercise the measurement check.
+        (self.d / ("job.%d" % os.getpid())).write_text(json.dumps({"pid": os.getpid(), "state": "running"}))
+        self.release("bench", bench)
+        timing = json.loads((self.d / "timing.json").read_text())
+        self.assertTrue(timing["contended"])
+        self.assertEqual(timing["overlapping_pids"], [os.getpid()])
 
     def test_reorder(self):
         holder = self.start(sys.executable, "-c", HOLD, "holder")

@@ -10,7 +10,8 @@ agent-build --gpu python render_batch.py       # exclusive GPU (benchmarks, 4K h
 agent-build --gpu-share --cpu 20 python train.py # shared GPU (50%) + honest 20% CPU budget
 agent-build --gpu-util 40 --cpu 25 ./render.sh # run alongside another shared GPU job (40%+50%<=100%)
 agent-build --sim --cpu 60 ./balance_batch     # long CPU job declaring 60% CPU budget
-agent-build --gpu --heavy ./gpu_timing.sh      # a quiet GPU and no build running
+agent-build --gpu-burst ./render_preview.sh    # short interactive GPU work, 90 second default
+agent-build --zero-contention --timing-json timing.json ./gpu_timing.sh
 ```
 
 A job waits its turn instead of doubling the load. Unlike a bare lock, the queue is visible, no
@@ -42,6 +43,8 @@ agent-build [CLASS ...] [OPTION ...] COMMAND [ARG ...]
 | (none) or `--heavy` | heavy | A full build or test suite. One per machine | 30 min |
 | `--light` | light | One small job, niced (`CARGO_BUILD_JOBS` defaults to 4), beside the heavy one | 10 min |
 | `--gpu` | gpu | Renders, GPU benchmarks, training | 60 min |
+| `--gpu-burst` | gpu (shared) | One short interactive GPU job at a time | 90 s, up to 5 min by request |
+| `--zero-contention` | all four, exclusive | Wall-clock and GPU frame-time benchmarks | 10 min by default (shortest class limit) |
 | `--sim` | sim | One long CPU job, such as a simulation batch, beside builds | 120 min |
 
 Classes combine. The job gets every slot it names, or waits holding none.
@@ -50,6 +53,7 @@ Classes combine. The job gets every slot it names, or waits holding none.
 |---|---|
 | `--gpu-share` | Share the GPU (shorthand for `--gpu --gpu-util 50`). Runs alongside another shared GPU job when total declared GPU% $\le$ `AGENT_BUILD_GPU_MAX_UTIL` (default 100) and free memory $\ge$ `AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT` (default 20%). Never use for throughput/timing benchmarks. |
 | `--gpu-util PCT` | Declare honest GPU share in `1..100` (implies `--gpu`; `100` = exclusive). |
+| `--timing-json PATH` | Save the wall time, contention flag, and GPU and memory readings from a `--zero-contention` run. |
 | `--cpu PCT` | Declare honest cooperative CPU utilization budget in `0..100` (gated against `AGENT_BUILD_CPU_MAX_UTIL`, default 100). Exports `AGENT_BUILD_CPU_PCT`, `AGENT_BUILD_GPU_PCT`, `AGENT_BUILD_CPU_CORES`. |
 | `--cpu-cores N` | Same as `--cpu`, expressed in logical cores (`100 * N / cpu_count`). |
 | `--priority high\|normal\|low` | Start in this queue tier (default `normal`). Within a tier, waiters go in sequence order. |
@@ -60,7 +64,7 @@ Classes combine. The job gets every slot it names, or waits holding none.
 
 | Command | Meaning |
 |---|---|
-| `agent-build --status` | Every slot's holder, age, busy or idle, and limit; the queue in order; available memory. |
+| `agent-build --status` | Every slot's holder, age, busy or idle, and limit; the queue in order; available memory and live macOS GPU telemetry when available. |
 | `agent-build --bump PID [PRIORITY]` | Move a waiter to the front of the specified tier (default `high`) and print its queue position. |
 | `agent-build --demote PID` | Move a waiter to the back at low priority and print its queue position. |
 | `agent-build --preempt [PID] REASON` | Ask a running preemptible job to yield, then automatically restart. With no PID, target the heavy holder. |
@@ -82,6 +86,7 @@ gpu    held 51m02s by pid 5170 (100% gpu, 5% cpu, priority low, preemptible), cp
 sim    free
 queue 1: pid 6012, waiting 2m31s for heavy+gpu (50% cpu, 100% gpu, priority normal (aged to high)): gpu_timing.sh in /work/app
 budget cpu 55%/100% | gpu 100%/100%
+gpu hardware: 37% device, 3% renderer, 3.1 GiB in use
 memory 31% available (jobs start above 10%)
 ```
 
@@ -120,6 +125,48 @@ shutdown or the subsequent wait ends the job with exit 75.
 Wrappers started before the upgrade finish under their original rules. Live queue edits
 require a wrapper that reads them, and preemption requires an explicit opt-in at launch.
 
+## Interactive GPU bursts
+
+`--gpu-burst` declares 10% GPU by default. Use `--gpu-util PCT` to declare a different
+share below 100%. Burst callers use the usual CPU budget and must leave the host's
+free-memory floor available after their `--mem` reservation and recent reservations.
+Only one burst runs at a time. A running exclusive GPU holder blocks it.
+
+When the burst fits in the declared GPU budget, it starts without a hardware probe.
+When shared jobs have already declared the entire GPU budget, the burst may start
+if live device utilization is at or below 85%. Busy hardware or an unavailable
+reading keeps it waiting. macOS uses `ioreg` without elevated permissions to read device,
+renderer and tiler utilization plus GPU memory in use. `--status` shows the device,
+renderer and memory readings alongside the declared budget.
+
+Bursts queue ahead of batch jobs, including aged waiters, and yield to waiting
+`--zero-contention` jobs. The limit defaults to 90 seconds. Set a custom limit of at
+most five minutes with `--max-minutes N REASON`. At the limit, the wrapper kills the
+burst's process group and exits 75.
+
+## Wall-clock measurement
+
+`--zero-contention` waits for heavy, light, sim and GPU to drain, then holds all
+four exclusively through the measurement. It allows the device up to two seconds
+to settle at or below 15% utilization before launching the command. The measured
+wall time excludes queueing, settling and telemetry collection before and after
+the command.
+
+```text
+agent-build: zero-contention wall=4.123s contended=false hw_gpu_before=2% hw_gpu_after=1%
+```
+
+The wrapper flags contention when the final pre-start GPU reading exceeds 15% or
+it observes another running holder in the same queue. GPU work outside
+`agent-build` can still start during the benchmark. Missing telemetry is reported
+as `unavailable` in the summary and `null` in JSON. With `--timing-json PATH`, the
+report includes `wall_s`, `contended`, `external_gpu_before_pct`, `overlapping_pids`,
+and `before` and `after` snapshots of GPU statistics and host memory in bytes.
+
+Start either mode outside a holder of the GPU slot, and start `--zero-contention`
+outside all slots. Explicit bursts and benchmarks still take locks with
+`AGENT_BUILD=off`.
+
 ## Guidance for agents
 
 Put something like this in the instructions file your agents read:
@@ -150,7 +197,7 @@ chmod +x ~/.local/bin/agent-build
 - **All or nothing.** A job tries its slots in a fixed order without blocking. If any is taken
   it releases the ones it got and tries again shortly. It never holds one shared lock while
   waiting for another.
-- **Order.** Waiters are ordered by priority, then sequence. A waiter's aging delay defaults
+- **Order.** Within each queue lane, waiters are ordered by priority, then sequence. A waiter's aging delay defaults
   to `AGENT_BUILD_STRICT_AFTER` seconds. Once aged, it competes at high priority with its
   existing sequence, so fresh urgent arrivals cannot starve it. When callers set different
   delays, a new waiter's aging deadline respects the places ahead of it in its tier. A job
@@ -176,7 +223,7 @@ chmod +x ~/.local/bin/agent-build
 - **Sleep.** Waits and holds count awake time. A machine that sleeps for seven hours does not
   wake to waiters that gave up or to jobs stopped at their limit. A holder moves its recorded
   start forward by the time slept, so `--status` and the arithmetic above stay right.
-- **Idle.** "idle now" means the holder's whole process tree used no measurable CPU for one
+- **Idle.** "idle now" means the command's process tree used no measurable CPU for one
   second. It is a hint; nothing is stopped for being idle. A GPU job can be fully busy with an
   idle CPU, so on the gpu slot it reads "cpu idle (normal for GPU work)".
 - **Nesting.** A command started under a slot that calls `agent-build` again for the same slot
@@ -191,7 +238,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | One holder per slot | `flock(2)` on the slot file, or the guarded PID file | `test.sh`: the second job starts after the first ends |
 | A job holds all its slots or none | `try_all` releases what it took on any miss | `test.sh`: a job waiting for heavy+gpu holds neither |
 | No stale lock | the kernel drops the lock when the wrapper exits | `test.sh`: the slot is free after a cancel |
-| Priority order with FIFO ties and protection for old waiters | `queue_key` and `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test_controls.py`: status order and actual starts |
+| Priority order with FIFO ties and aging within a lane | `queue_key` and `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test_controls.py`: status order and actual starts |
 | A job that needs several slots is not starved | `queue_block`: it reserves all its slots after `AGENT_BUILD_STRICT_AFTER` | `check_queue.py`: STARVED |
 | Running ahead lengthens nobody's worst wait | `bound_for_pass`: the passing job's limit ends before the holder's | `check_queue.py`: STARVED and WORST WAIT |
 | The queue never stops with jobs waiting | `queue_block` only ever defers to an earlier job | `check_queue.py`: STUCK |
@@ -215,6 +262,8 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | `AGENT_BUILD_MIN_FREE_PCT` | Free-memory floor, percent of total; 0 turns it off | 10 |
 | `AGENT_BUILD_STRICT_AFTER` | Seconds a multi-slot waiter leaves its unblocked slots open to later jobs | 120 |
 | `AGENT_BUILD_PASS_MAX` | Longest limit, in minutes, of a job that may run ahead on a reserved slot; 0 turns that off | 15 |
+| `AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT` | Highest live GPU device utilization that permits a burst when shared holders have declared the entire GPU budget | 85 |
+| `AGENT_BUILD_GPU_SETTLE_S` | Seconds a benchmark waits for GPU utilization to settle at or below 15% | 2 |
 
 ### Sharing locks with existing scripts
 
@@ -253,16 +302,19 @@ acquisition, first in first out, running ahead and its two refusals, bounded wai
 the memory floor, status, cancel of running and waiting jobs, nested calls and the PID-file GPU
 lock.
 
+Tests can set `AGENT_BUILD_TEST_GPU_HW=device=37,renderer=3,tiler=3,in_use_gb=3.2`
+to supply GPU telemetry on any platform. An empty value simulates unavailable telemetry.
+
 ### Can anything get stuck?
 
 ```sh
 ./check_queue.py              # every state of four small queues
 ./check_queue.py --self-test  # four deliberately broken rules; each must be caught
-python3 test_controls.py     # real wrappers, checkpoint and restart, TERM-to-KILL escalation
+python3 -m unittest -v test_controls.py  # real wrappers, scheduling, GPU telemetry and timing
 ```
 
 The ordering rule is one pure function, `queue_block`. `check_queue.py` imports that function from
-the tool itself and visits every state a small queue can reach: clients that arrive at any time
+the tool itself and visits every state a small ordinary queue can reach: clients that arrive at any time
 and come back for ever, waiters that try in any order and read each other's records late, jobs that
 finish at any moment or are stopped at their limit. It reports a counterexample trace if the queue
 can stop with jobs waiting, if any client can wait for ever while others keep running, or if
