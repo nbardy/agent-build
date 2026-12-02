@@ -1,32 +1,25 @@
 # agent-build
 
-**Local resource & contention scheduling for coding agents fighting over one machine.**
+The perfect tool for managing agent contention on your local machines. It lets agents queue jobs, preempt each other's tasks, and use small burst jobs when the machine is full — all incredibly lightweight (a single zero-dependency Python file), tested under real contention across Claude, Gemini, and Codex all fighting for local training runs and GPU renders across multiple projects, and proved verifiably safe. This tool has been hardened in theory and practice, and returns clear messages and options that let agents work around and with contention in elegant, friendly ways.
 
-When Claude, Gemini, and Codex all run builds, ML training, simulations, and GPU renders across multiple projects on the same workstation, naive parallel execution melts memory and turns every job into a crawl — while naive lockfiles deadlock, hide the queue, and starve short interactive renders behind 4-hour training runs.
-
-`agent-build` is a **single-file, zero-dependency Python 3** coordinator hardened in both **practice** (battle-tested daily across concurrent Claude, Gemini, and Codex sessions competing over local ML training, GPU rendering, and Rust builds across multiple repos) and **theory** (exhaustively verified over **452,000+ reachable queue states** in [`check_queue.py`](check_queue.py) for zero deadlock, zero starvation, and strict mutual exclusion). It gives agents clear status output, actionable exit codes, and cooperative options so they work *around* and *with* contention elegantly:
-
-- **Visible, bounded queues (`--status`, exit `69`/`75`)** — every waiter learns *who* holds the slot, *why*, and *when* to retry or do other work.
-- **Cooperative priorities & preemption (`--priority`, `--bump`, `--demote`, `--preemptible`)** — agents can yield, auto-requeue, and resume checkpointed work cleanly.
-- **Hardware-aware short GPU bursts (`--gpu-burst`)** — slips a `<= 90 s` interactive render/test safely through over-claimed GPU budgets whenever live macOS hardware telemetry (`ioreg`) confirms real headroom (`<= 85%`) and memory is above floor.
-- **True zero-contention benchmarking (`--zero-contention --timing-json`)** — drains and locks every slot exclusively, waits for GPU activity to settle, and reports exact wall-clock time plus an honest `contended` flag.
-
-## One-Prompt Install (Paste Into Claude, Codex, or Gemini)
-
-Copy this prompt into your coding agent of choice — it clones `agent-build`, installs it to `~/.local/bin/agent-build`, and wires concise usage rules into `AGENTS.md`, `CLAUDE.md`, and `GEMINI.md`:
+## Install (paste into your agent of choice)
 
 ```text
 Install `agent-build` from https://github.com/nbardy/agent-build on this machine and configure my coding agents to use it:
 
 1. Clone https://github.com/nbardy/agent-build.git to ~/.local/share/agent-build (or pull if it already exists), make `agent-build` executable, and symlink it to ~/.local/bin/agent-build (ensuring ~/.local/bin is in PATH).
 2. Run `agent-build --status` to verify the install works.
-3. Idempotently add a concise "Local Resource Scheduler (`agent-build`)" note to `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md` (create parent directories if needed, skip if already documented) instructing agents to:
-   - Wrap heavy builds/test suites in `agent-build <cmd>`, small checks in `agent-build --light <cmd>`, long CPU sims in `agent-build --sim <cmd>`.
-   - Use `agent-build --gpu-burst <cmd>` for short <=90s interactive GPU renders/tests, `agent-build --gpu-share <cmd>` for long shared GPU training (add `--preemptible` when checkpointed), and `agent-build --zero-contention --timing-json <path> <cmd>` for strict wall-clock / GPU frame-time benchmarks.
-   - Inspect live holders, hardware GPU utilization, and queue order with `agent-build --status`, and handle exit 69 (wait timeout) / exit 75 (cancelled or hold limit) gracefully instead of bypassing the queue.
+3. Add a short note to `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/GEMINI.md` (creating parent directories if needed, skipping if already there) telling agents to use `agent-build` for builds, tests, sims, training, and GPU renders (`--light`, `--sim`, `--gpu-share`, `--gpu-burst`, `--zero-contention`, `--preemptible`, `--status`, and handling exit 69/75 cleanly).
 ```
 
-## Quick Examples
+---
+**— SLOP LINE —**
+
+*Above this line is human-written description meant for humans. Below this is AI description canon, meant to explain the utility's reasoning and APIs to another agent encountering it for the first time.*
+
+---
+
+Shared slots for heavy work on one machine, for machines where several coding agents (or people) work at once. Put it in front of anything heavy and say what the job needs:
 
 ```sh
 agent-build cargo build --release              # a full build or test suite
