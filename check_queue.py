@@ -1,39 +1,42 @@
 #!/usr/bin/env python3
 """check_queue.py: can anything get stuck? Every state of a small queue, with the real ordering policy.
 
-    ./check_queue.py              all scenarios (under a minute)
+    ./check_queue.py              all scenarios
     ./check_queue.py incident     one scenario
     ./check_queue.py --self-test  deliberately broken policies; each must be caught
 
-This is a model checker for agent-build's queue. It does not model the policy: it imports
-`queue_block` from the agent-build file beside it and calls it. What it models is the world around
-that function, as a small machine whose every reachable state it visits:
+This checker calls `queue_block` and `gpu_admission_block` from the agent-build file beside it.
+It visits every reachable state of the small machine around those rules:
 
     a client is idle, waiting or running;
-    an idle client may arrive at any time, behind everyone already waiting, and comes back for ever;
+    an idle client may arrive at any time, behind everyone already waiting, and can come back for ever;
+    the benchmark arrives once, so an infinite stream of higher-priority benchmarks is outside the model;
     a waiter tries at any time, in any order: it asks queue_block, then takes its slots all or none,
         and records what blocked it, exactly as the tool does (another waiter may read that record late);
     a running job may finish at any moment, and is stopped when its limit is reached;
-    30 seconds pass only once every waiter has tried since the last change (waiters poll twice a second).
+    30 seconds pass only once every waiter has tried since the last start, finish or tick.
 
-It checks three things and prints a counterexample trace for any that fails:
+It checks four things and prints a counterexample trace for any that fails:
 
     STUCK      a settled state where jobs wait and nothing runs, or where the job at the head of the
                queue is blocked by the queue and not by a slot that something holds.
     STARVED    a cycle, with time passing, through states in which one client waits throughout: it
                could wait for ever while others keep running.
+    OVERLAP    a burst runs alongside a benchmark or another burst.
     WORST WAIT the longest any client can wait, in minutes, over every behaviour of the others.
                Running ahead claims that no job's worst wait gets longer. The table shows it off and on.
 
-Time moves in 30 second steps and limits are a few minutes, so the space is small; the policy only
-compares ages and remaining times, so the shapes are the same at real sizes. Memory, foreign locks,
-sleep and a killed wrapper are outside the model.
+Time moves in 30-second steps with fair polling and enforced hold limits. A hardware probe may
+allow or deny an over-budget burst on each attempt. CPU and memory capacity are sufficient, and
+foreign locks, benchmark settling, sleep, queue edits and wrapper failures are outside the model.
 """
 import importlib.machinery
 import importlib.util
 import os
 import sys
 from collections import deque
+from functools import lru_cache
+from typing import NamedTuple
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _loader = importlib.machinery.SourceFileLoader("agent_build", os.path.join(HERE, "agent-build"))
@@ -48,23 +51,45 @@ STRICT_TICKS = 2
 os.environ["AGENT_BUILD_STRICT_AFTER"] = str(STRICT_TICKS * TICK)  # a waiter reserves all its slots after a minute
 H, G, S = ab.HEAVY, ab.GPU, ab.SIM
 
-# name -> (slots, limit in minutes[, priority]). A limit of 1 is a short job.
+os.environ["AGENT_BUILD_GPU_MAX_UTIL"] = "90"
+
+
+class Client(NamedTuple):
+    slots: tuple
+    limit_min: float
+    priority: int = 0
+    gpu_pct: float = 100.0
+    mode: str = None
+    repeat: bool = True
+
+
+# At a 90% cap, a 90% trainer fills the budget and a 10% burst needs hardware headroom
+# to join it. A lone burst also occupies enough declared budget to keep that trainer out.
+BURSTS = {"burst-a": Client((G,), 1.5, gpu_pct=10, mode=ab.BURST),
+          "burst-b": Client((G,), 1.5, gpu_pct=10, mode=ab.BURST)}
+TRAIN = Client((G,), 4, gpu_pct=90)
+BENCHMARK = Client(ab.SLOTS, 2, mode=ab.ZERO_CONTENTION, repeat=False)
 SCENARIOS = {
     # 25 Nov: a build holds heavy, a heavy+gpu job waits on it, short and long gpu jobs queue behind.
-    "incident": {"build": ((H,), 4), "both": ((H, G), 2), "render": ((G,), 1), "train": ((G,), 3)},
+    "incident": {"build": Client((H,), 4), "both": Client((H, G), 2),
+                 "render": Client((G,), 1), "train": Client((G,), 3)},
     # Short jobs on both of the waiter's slots: can they take turns in front of it for ever?
-    "two-lanes": {"build": ((H,), 4), "check": ((H,), 1), "both": ((H, G), 2), "render": ((G,), 1)},
+    "two-lanes": {"build": Client((H,), 4), "check": Client((H,), 1),
+                  "both": Client((H, G), 2), "render": Client((G,), 1)},
     # Two waiters for several slots that overlap on the gpu.
-    "overlap": {"both": ((H, G), 2), "gpusim": ((G, S), 2), "build": ((H,), 3), "render": ((G,), 1)},
+    "overlap": {"both": Client((H, G), 2), "gpusim": Client((G, S), 2),
+                "build": Client((H,), 3), "render": Client((G,), 1)},
     # A fresh urgent job can always arrive. Aging must still give the low-priority client a turn.
-    "priority": {"batch": ((H,), 1, -1), "urgent": ((H,), 1, 1), "next": ((H,), 1, 1)},
+    "priority": {"batch": Client((H,), 1, -1), "urgent": Client((H,), 1, 1), "next": Client((H,), 1, 1)},
+    "burst-vs-zero-contention": {"train": TRAIN, "benchmark": BENCHMARK, **BURSTS},
+    "burst-vs-batch": {"train": TRAIN, "batch": TRAIN._replace(limit_min=120), **BURSTS},
 }
 
 
 def waiting_job(spec, st, order, i):
     since = NOW - st[i][1] * TICK
     return {"state": "waiting", "seq": 1 + order.index(i), "since": since,
-            "priority": spec[i][2] if len(spec[i]) > 2 else 0, "strict_at": since + STRICT_TICKS * TICK}
+            "priority": spec[i].priority, "mode": spec[i].mode, "strict_at": since + STRICT_TICKS * TICK}
 
 
 def explore(clients):
@@ -72,9 +97,33 @@ def explore(clients):
     names = list(clients)
     spec = [clients[n] for n in names]
 
+    records = [{"pid": i + 1, "slots": [s for s in ab.SLOTS if s in c.slots],
+                "limit_min": c.limit_min, "mode": c.mode, "gpu_pct": c.gpu_pct} for i, c in enumerate(spec)]
+
+    @lru_cache(maxsize=None)
+    def slot_results(i, running):
+        """Distinct first blockers from the real GPU rule, over all possible probe results."""
+        held = {s for k in running for s in spec[k].slots}
+        running_gpu = [records[k] for k in running if G in spec[k].slots]
+        denied_gpu = ()
+        for slot in records[i]["slots"]:
+            if slot == G:
+                ceiling = 85 if spec[i].mode == ab.BURST else None
+                results = {ab.gpu_admission_block(spec[i].gpu_pct, running_gpu, ceiling,
+                                                  lambda: {"device_pct": pct}) for pct in (0, 100)}
+                if None not in results:
+                    return (G,)
+                if len(results) > 1:
+                    denied_gpu = (G,)  # Busy and unavailable telemetry publish the same blocker.
+            elif slot in held:
+                return denied_gpu + (slot,)
+        return denied_gpu + ("go",)
+
+    finished = [("idle",) if c.repeat else ("done",) for c in spec]
+
     def job(st, order, i):
         c = st[i]
-        j = {"pid": i + 1, "slots": [s for s in ab.SLOTS if s in spec[i][0]], "limit_min": spec[i][1]}
+        j = records[i].copy()
         if c[0] == "wait":
             j.update(waiting_job(spec, st, order, i))
             if c[2] != "unset":
@@ -83,31 +132,36 @@ def explore(clients):
             j.update(state="running", seq=0, since=NOW - c[1] * TICK)
         return j
 
-    def stale(st, but=None):
-        return tuple(("wait", c[1], c[2], False) if c[0] == "wait" and k != but else c for k, c in enumerate(st))
+    def stale(st):
+        return tuple(("wait", c[1], c[2], False) if c[0] == "wait" else c for c in st)
 
     def steps(state):
         st, order = state
-        live = [job(st, order, i) for i in range(len(st)) if st[i][0] != "idle"]
-        held = {s for i, c in enumerate(st) if c[0] == "run" for s in spec[i][0]}
+        live = {i: job(st, order, i) for i, c in enumerate(st) if c[0] in ("wait", "run")}
+        running = tuple(i for i, c in enumerate(st) if c[0] == "run")
         out = []
         for i, c in enumerate(st):
             if c[0] == "idle":
-                out.append(("arrive " + names[i], (st[:i] + (("wait", 0, "unset", False),) + st[i + 1:], order + (i,))))
+                arrived = st[:i] + (("wait", 0, "unset", False),) + st[i + 1:]
+                out.append(("arrive " + names[i], (arrived, order + (i,))))
             elif c[0] == "run":
-                out.append(("finish " + names[i], (stale(st[:i] + (("idle",),) + st[i + 1:]), order)))
-            elif not c[3]:
-                waiter, _ = ab.queue_block(job(st, order, i), live, NOW)
-                on = None if waiter is not None else next((s for s in ab.SLOTS if s in spec[i][0] and s in held), "go")
-                if on == "go":
-                    out.append(("start " + names[i], (stale(st[:i] + (("run", 0),) + st[i + 1:]), tuple(k for k in order if k != i))))
-                else:
-                    out.append(("try " + names[i], (st[:i] + (("wait", c[1], on, True),) + st[i + 1:], order)))
+                out.append(("finish " + names[i], (stale(st[:i] + (finished[i],) + st[i + 1:]), order)))
+            elif c[0] == "wait" and not c[3]:
+                waiter, _ = ab.queue_block(live[i], [j for k, j in live.items() if k != i], NOW)
+                for on in (None,) if waiter is not None else slot_results(i, running):
+                    if on == "go":
+                        started = st[:i] + (("run", 0),) + st[i + 1:]
+                        out.append(("start " + names[i], (stale(started), tuple(k for k in order if k != i))))
+                    else:
+                        tried = st[:i] + (("wait", c[1], on, True),) + st[i + 1:]
+                        # A record write does not open a slot. In the GPU queues both
+                        # queue-blocked and GPU-blocked records reserve the same GPU slot.
+                        out.append(("try " + names[i], (tried, order)))
         if all(c[3] for c in st if c[0] == "wait"):
             nxt = []
             for i, c in enumerate(st):
                 if c[0] == "run":
-                    nxt.append(("idle",) if (c[1] + 1) * TICK >= spec[i][1] * 60 else ("run", c[1] + 1))
+                    nxt.append(finished[i] if (c[1] + 1) * TICK >= spec[i].limit_min * 60 else ("run", c[1] + 1))
                 elif c[0] == "wait":
                     nxt.append(("wait", min(c[1] + 1, STRICT_TICKS), c[2], False))
                 else:
@@ -136,13 +190,23 @@ def trace(parent, state):
 
 
 def stuck(names, spec, graph, parent):
-    for (st, order), edges in graph.items():
+    for st, order in graph:
         if order and all(c[3] for c in st if c[0] == "wait"):
             if not any(c[0] == "run" for c in st):
                 return "jobs wait and nothing runs after: " + trace(parent, (st, order))
             first = min(order, key=lambda i: ab.queue_key(waiting_job(spec, st, order, i), NOW))
             if st[first][2] is None:
                 return "%s is first in the queue and blocked by the queue after: %s" % (names[first], trace(parent, (st, order)))
+    return None
+
+
+def burst_overlap(names, spec, graph, parent):
+    for state in graph:
+        running = [i for i, c in enumerate(state[0]) if c[0] == "run"]
+        bursts = [names[i] for i in running if spec[i].mode == ab.BURST]
+        benches = [names[i] for i in running if spec[i].mode == ab.ZERO_CONTENTION]
+        if bursts and len(bursts + benches) > 1:
+            return "%s run together after: %s" % (" and ".join(bursts + benches), trace(parent, state))
     return None
 
 
@@ -185,6 +249,20 @@ def components(nodes, edges):
     return out
 
 
+def cycle_trace(graph, origin, tick_target, component):
+    """Close the positive-time edge with a path back to its source inside the SCC."""
+    todo = deque([tick_target])
+    parent = {tick_target: None}
+    while origin not in parent:
+        state = todo.popleft()
+        for label, nxt in graph[state]:
+            if nxt in component and nxt not in parent:
+                parent[nxt] = state, label
+                todo.append(nxt)
+    tail = trace(parent, origin)
+    return "30s" if origin == tick_target else "30s > " + tail
+
+
 def waits(names, graph, parent):
     """Per client: ('starved', trace) or ('max', minutes), over the states in which it is waiting."""
     result = {}
@@ -202,13 +280,19 @@ def waits(names, graph, parent):
                     cost = TICK if label == "30s" else 0
                     if of[t] == k:
                         if cost:
-                            starved = (s, label)
+                            starved = (s, t, set(comp))
+                            break
                     else:
                         best = max(best, cost + longest[of[t]])
+                if starved:
+                    break
+            if starved:
+                break
             longest[k] = best
         if starved:
-            result[name] = ("starved", "time passes and the queue is back where it was, %s still waiting, after: %s"
-                            % (name, trace(parent, starved[0])))
+            origin, tick_target, component = starved
+            result[name] = ("starved", "%s still waiting after: %s | repeat: %s"
+                            % (name, trace(parent, origin), cycle_trace(graph, origin, tick_target, component)))
         else:
             result[name] = ("max", max((longest[of[s]] for s in inside if s[0][i][1:3] == (0, "unset")), default=0) / 60)
     return result
@@ -220,22 +304,36 @@ def check(which, show=True):
     say = print if show else (lambda *a: None)
     for title in which:
         clients = SCENARIOS[title]
-        say("%s: %s" % (title, ", ".join("%s=%s/%dm" % (n, ab.names(c[0]), c[1]) for n, c in clients.items())))
+        say("%s: %s" % (title, ", ".join("%s=%s/%gm" % (n, c.mode or ab.names(c.slots), c.limit_min) for n, c in clients.items())))
         rows = {}
-        for pass_max in ("0", "1", "2"):
+        gpu_modes = any(c.mode for c in clients.values())
+        # The GPU-only waiters share the same slot and a benchmark reserves all slots
+        # immediately. Neither can lend a slot through the legacy PASS_MAX policy.
+        for pass_max in ("0",) if gpu_modes else ("0", "1", "2"):
             os.environ["AGENT_BUILD_PASS_MAX"] = pass_max
             names, spec, graph, parent = explore(clients)
             problem = stuck(names, spec, graph, parent)
-            rows[pass_max] = (len(graph), waits(names, graph, parent))
             if problem:
                 problems.append("STUCK in %s with PASS_MAX=%s: %s" % (title, pass_max, problem))
+            if gpu_modes:
+                problem = burst_overlap(names, spec, graph, parent)
+                if problem:
+                    problems.append("OVERLAP in %s: %s" % (title, problem))
+                train = names.index("train")
+                burst_starts = {"start " + n for n, c in clients.items() if c.mode == ab.BURST}
+                batch = names.index("batch") if "batch" in names else None
+                if not any(st[train][0] == "run" and (batch is None or st[batch][:2] == ("wait", STRICT_TICKS))
+                           and any(label in burst_starts for label, _ in edges)
+                           for (st, _), edges in graph.items()):
+                    problems.append("NO BURST AHEAD in %s: no burst shares with training in the expected queue" % title)
+            rows[pass_max] = (len(graph), waits(names, graph, parent))
             problems += ["STARVED in %s with PASS_MAX=%s: %s" % (title, pass_max, what)
                          for kind, what in rows[pass_max][1].values() if kind == "starved"]
         say("  %-12s%s      states" % ("PASS_MAX", "".join("%10s" % n for n in clients)))
         for pass_max, (count, w) in rows.items():
             cells = "".join("%10s" % ("%g" % v if k == "max" else "for ever") for k, v in (w[n] for n in clients))
             say("  %-12s%s %11d" % (pass_max + " min" + (" (off)" if pass_max == "0" else ""), cells, count))
-        for pass_max in ("1", "2"):
+        for pass_max in list(rows)[1:]:
             for n in clients:
                 a, b = rows["0"][1][n], rows[pass_max][1][n]
                 if a[0] == "max" and b[0] == "max" and b[1] > a[1]:
@@ -269,24 +367,43 @@ def _pass_without_end(job, waiter, others, now):
     return next((r for r in others if r["state"] == "running" and set(r["slots"]) & blocking), None)
 
 
+_queue_block = ab.queue_block
+_gpu_admission_block = ab.gpu_admission_block
+
+
+def _burst_ignores_benchmark(job, others, now):
+    if job.get("mode") == ab.BURST:
+        others = [j for j in others if not (j["state"] == "waiting" and j.get("mode") == ab.ZERO_CONTENTION)]
+    return _queue_block(job, others, now)
+
+
+def _overlapping_bursts(gpu_pct, running_gpu, ceiling, read_hw):
+    if ceiling is not None:
+        running_gpu = [dict(j, mode=None) if j.get("mode") == ab.BURST else j for j in running_gpu]
+    return _gpu_admission_block(gpu_pct, running_gpu, ceiling, read_hw)
+
+
 MUTANTS = [
-    ("a later job may overtake on the same slot", "queue_block", _no_order, "STARVED"),
-    ("a waiter for several slots reserves nothing", "queue_block", _no_reservation, "STARVED"),
-    ("running ahead ignores when the holder must end", "bound_for_pass", _pass_without_end, "STARVED"),
-    ("later urgent jobs always outrank an old waiter", "queue_key", _no_aging, "STARVED"),
+    ("priority", "a later job may overtake on the same slot", "queue_block", _no_order, "STARVED"),
+    ("two-lanes", "a waiter for several slots reserves nothing", "queue_block", _no_reservation, "STARVED"),
+    ("two-lanes", "running ahead ignores when the holder must end", "bound_for_pass", _pass_without_end, "STARVED"),
+    ("priority", "later urgent jobs always outrank an old waiter", "queue_key", _no_aging, "STARVED"),
+    ("burst-vs-zero-contention", "bursts ignore a waiting benchmark", "queue_block", _burst_ignores_benchmark,
+     "benchmark still waiting"),
+    ("burst-vs-zero-contention", "two bursts may share the GPU", "gpu_admission_block", _overlapping_bursts, "OVERLAP"),
 ]
 
 
 def self_test():
     failed = False
-    for what, name, broken, expect in MUTANTS:
+    for scenario, what, name, broken, expect in MUTANTS:
         real = getattr(ab, name)
         setattr(ab, name, broken)
         try:
-            found = check(["priority"] if name == "queue_key" else list(SCENARIOS), show=False)
+            found = check([scenario], show=False)
         finally:
             setattr(ab, name, real)
-        hit = [p for p in found if p.startswith(expect)]
+        hit = [p for p in found if p.startswith(expect) or p.startswith("STARVED") and expect in p]
         print("%s  if %s: %s" % ("ok  " if hit else "MISS", what, (hit or found or ["nothing found"])[0][:230]))
         failed |= not hit
     return failed
@@ -298,7 +415,7 @@ def main(args):
     problems = check(args or list(SCENARIOS))
     for p in problems:
         print(p)
-    print("PROBLEMS FOUND (above)" if problems else "no stuck state, no starvation, no longer worst wait")
+    print("PROBLEMS FOUND (above)" if problems else "no stuck state, no starvation, no burst overlap, no longer worst wait with PASS_MAX")
     return 1 if problems else 0
 
 

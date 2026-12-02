@@ -229,6 +229,27 @@ class PidLock:
         return {"holder": pid, "owner": pid, "since": int(time.time() - age), "label": ps_field(pid, "command")[:120]}
 
 
+def gpu_admission_block(gpu_pct, running_gpu, burst_ceiling, read_hw):
+    """The shared/exclusive GPU admission policy, with the hardware reading supplied by the caller."""
+    used = sum(job_gpu_pct(j) for j in running_gpu)
+    if (gpu_pct >= 100.0 and running_gpu
+            or any(job_gpu_pct(j) >= 100.0 for j in running_gpu)
+            or burst_ceiling is not None and any(j.get("mode") == BURST for j in running_gpu)):
+        return ("slot", GPU)
+    if gpu_pct < 100.0:
+        cap = gpu_max_util()
+        if used + gpu_pct > cap + 1e-6:
+            if burst_ceiling is None or not running_gpu or used + 1e-6 < cap:
+                return ("slot", GPU)
+            hw = read_hw()
+            if hw is None:
+                return ("gpu_hw", "gpu hardware telemetry unavailable while declared GPU budget is full")
+            if hw["device_pct"] > burst_ceiling:
+                return ("gpu_hw", "gpu hardware busy: %g%% device util > %g%% burst ceiling"
+                        % (hw["device_pct"], burst_ceiling))
+    return None
+
+
 class SharedGpuLock:
     """Cooperative shared/exclusive GPU lock backed by flock(slot.gpu) + optional foreign PID file.
 
@@ -266,22 +287,9 @@ class SharedGpuLock:
         """Return an admission blocker, or None after acquiring the GPU."""
         if self._foreign_holder(running_gpu) is not None:
             return ("slot", GPU)
-        used = sum(job_gpu_pct(j) for j in running_gpu)
-        if (self.exclusive and running_gpu
-                or any(job_gpu_pct(j) >= 100.0 for j in running_gpu)
-                or burst_ceiling is not None and any(j.get("mode") == BURST for j in running_gpu)):
-            return ("slot", GPU)
-        if not self.exclusive:
-            cap = gpu_max_util()
-            if used + self.gpu_pct > cap + 1e-6:
-                if burst_ceiling is None or not running_gpu or used + 1e-6 < cap:
-                    return ("slot", GPU)
-                hw = gpu_hw_stats()
-                if hw is None:
-                    return ("gpu_hw", "gpu hardware telemetry unavailable while declared GPU budget is full")
-                if hw["device_pct"] > burst_ceiling:
-                    return ("gpu_hw", "gpu hardware busy: %g%% device util > %g%% burst ceiling"
-                            % (hw["device_pct"], burst_ceiling))
+        block = gpu_admission_block(self.gpu_pct, running_gpu, burst_ceiling, gpu_hw_stats)
+        if block is not None:
+            return block
         if self.pidfile:
             # A foreign caller can claim its PID lock during the hardware probe.
             with open(self.pidfile + ".guard", "a") as guard:
@@ -600,11 +608,12 @@ def bound_for_pass(job, waiter, others, now):
 
 
 def queue_key(job, now):
-    """A waiter ages into high priority at its reservation deadline, then competes by sequence."""
+    """At its deadline a waiter competes with bursts at high priority, then by sequence."""
     priority = job.get("priority", 0)
-    if now >= job.get("strict_at", job["since"] + STRICT_AFTER_S):
+    aged = now >= job.get("strict_at", job["since"] + STRICT_AFTER_S)
+    if aged:
         priority = PRIORITIES["high"]
-    lane = {ZERO_CONTENTION: 6, BURST: 3}.get(job.get("mode"), 0)
+    lane = 6 if job.get("mode") == ZERO_CONTENTION else 3 if aged or job.get("mode") == BURST else 0
     return -priority - lane, job.get("seq", 0)
 
 
@@ -617,6 +626,20 @@ def aging_deadline(waiting, now, front=False):
 
 def reserved(job, now):
     return now - job["since"] >= strict_after_s() or now >= job.get("strict_at", float("inf"))
+
+
+def bound_for_burst(job, waiter, others, now):
+    # A burst may use real hardware headroom while ordinary GPU holders alone keep the
+    # waiter out. Exclude running bursts from the bound so they cannot take turns extending it.
+    holders = [j for j in others if j["state"] == "running" and GPU in j["slots"] and j.get("mode") != BURST]
+    if not holders or any(j.get("limit_min") is None for j in holders):
+        return None
+    if gpu_admission_block(job_gpu_pct(waiter), holders, None, None) is None:
+        return None
+    first = min(holders, key=lambda j: j["since"] + j["limit_min"] * 60)
+    if now + job["limit_min"] * 60 + PASS_MARGIN_S <= first["since"] + first["limit_min"] * 60:
+        return first
+    return None
 
 
 def queue_block(job, others, now):
@@ -632,9 +655,16 @@ def queue_block(job, others, now):
     ahead_of = {}
     order = queue_key(job, now)
     for j in others:
-        if j["state"] == "waiting" and queue_key(j, now) < order and set(j["slots"]) & set(job["slots"]):
+        if j["state"] == "waiting" and queue_key(j, now) < order and (overlap := set(j["slots"]) & set(job["slots"])):
             on = j.get("blocked_on")
-            if j.get("mode") == ZERO_CONTENTION or on in job["slots"]:
+            if j.get("mode") == ZERO_CONTENTION:
+                return j, {}
+            if job.get("mode") == BURST and j.get("mode") is None and overlap == {GPU}:
+                bound = bound_for_burst(job, j, others, now)
+                if bound is not None:
+                    ahead_of[j["pid"]] = bound
+                    continue
+            if on in job["slots"]:
                 return j, {}
             if on is None or reserved(j, now):
                 bound = bound_for_pass(job, j, others, now)

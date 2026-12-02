@@ -139,10 +139,13 @@ reading keeps it waiting. macOS uses `ioreg` without elevated permissions to rea
 renderer and tiler utilization plus GPU memory in use. `--status` shows the device,
 renderer and memory readings alongside the declared budget.
 
-Bursts queue ahead of batch jobs, including aged waiters, and yield to waiting
-`--zero-contention` jobs. The limit defaults to 90 seconds. Set a custom limit of at
-most five minutes with `--max-minutes N REASON`. At the limit, the wrapper kills the
-burst's process group and exits 75.
+Bursts queue ahead of fresh batch jobs and yield to waiting `--zero-contention`
+jobs. At the reservation deadline, a batch waiter can take its turn ahead of
+new bursts. A burst can still use hardware headroom if existing GPU holders
+keep the earlier waiter out and the burst fits before the earliest holder
+limit with a 30-second margin. The burst limit defaults to 90 seconds. Set a
+custom limit of up to five minutes with `--max-minutes N REASON`. At the limit,
+the wrapper kills the burst's process group and exits 75.
 
 ## Wall-clock measurement
 
@@ -238,7 +241,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | One holder per slot | `flock(2)` on the slot file, or the guarded PID file | `test.sh`: the second job starts after the first ends |
 | A job holds all its slots or none | `try_all` releases what it took on any miss | `test.sh`: a job waiting for heavy+gpu holds neither |
 | No stale lock | the kernel drops the lock when the wrapper exits | `test.sh`: the slot is free after a cancel |
-| Priority order with FIFO ties and aging within a lane | `queue_key` and `queue_block`: an earlier waiter blocked on a slot I need goes first | `check_queue.py`: STARVED; `test_controls.py`: status order and actual starts |
+| Priority order with FIFO ties and aging | `queue_key` and `queue_block`: an earlier waiter blocked on a slot I need goes first, with bounded GPU headroom for bursts | `check_queue.py`: STARVED; `test_controls.py`: status order and actual starts |
 | A job that needs several slots is not starved | `queue_block`: it reserves all its slots after `AGENT_BUILD_STRICT_AFTER` | `check_queue.py`: STARVED |
 | Running ahead lengthens nobody's worst wait | `bound_for_pass`: the passing job's limit ends before the holder's | `check_queue.py`: STARVED and WORST WAIT |
 | The queue never stops with jobs waiting | `queue_block` only ever defers to an earlier job | `check_queue.py`: STUCK |
@@ -308,21 +311,25 @@ to supply GPU telemetry on any platform. An empty value simulates unavailable te
 ### Can anything get stuck?
 
 ```sh
-./check_queue.py              # every state of four small queues
-./check_queue.py --self-test  # four deliberately broken rules; each must be caught
+./check_queue.py              # every reachable state of six small queues
+./check_queue.py --self-test  # deliberately broken rules; each must be caught
 python3 -m unittest -v test_controls.py  # real wrappers, scheduling, GPU telemetry and timing
 ```
 
-The ordering rule is one pure function, `queue_block`. `check_queue.py` imports that function from
-the tool itself and visits every state a small ordinary queue can reach: clients that arrive at any time
-and come back for ever, waiters that try in any order and read each other's records late, jobs that
-finish at any moment or are stopped at their limit. It reports a counterexample trace if the queue
-can stop with jobs waiting, if any client can wait for ever while others keep running, or if
-running ahead makes any client's worst wait longer. `test.sh` runs both commands. Change the rule,
-or add a class, and this tells you in seconds whether something can now starve.
+`check_queue.py` uses the real queue ordering and GPU admission rules. It visits
+every reachable state in each model, including recurring arrivals, waiters polling
+in any order, and jobs finishing early or at their hold limit. It reports a trace
+for deadlock, a repeatable cycle for starvation, and the maximum elapsed wait
+for each client. The ordinary queues compare wait bounds with and without the
+legacy pass-ahead rule.
 
-It checks the rule, not the machinery around it: memory, locks held through other tools, sleep
-and a killed wrapper are outside the model.
+The GPU queues model two recurring burst clients, a shared trainer, and either a
+one-shot benchmark or a recurring two-hour training job. Both GPU queues check
+burst mutual exclusion and exercise hardware admission at a full declared GPU
+budget. Time advances in 30-second steps with a one-minute reservation deadline.
+The bounds assume fair polling, sufficient CPU and memory capacity, and enforced
+hold limits. Foreign locks, benchmark settling, sleep, queue edits, and wrapper
+failures are outside the model.
 
 [NOTES.md](NOTES.md) records what went wrong on a real machine and why each rule exists. Add to
 it when the tool surprises you.
