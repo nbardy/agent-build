@@ -489,6 +489,17 @@ def gpu_share_floor_pct():
     return float(os.environ.get("AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT", str(max(20.0, floor_pct()))))
 
 
+def memory_block(job, mem, recent_gb, running_gpu):
+    if not mem:
+        return ("memory_unknown", None) if job.get("mode") == BURST else None
+    floor, share_floor = job["memory_floors"]
+    min_pct = share_floor if running_gpu else floor
+    left = mem[0] - (recent_gb + (job.get("mem_gb") or 0)) * GIB
+    if left < min_pct / 100 * mem[1]:
+        return ("memory", (100.0 * mem[0] / mem[1], min_pct))
+    return None
+
+
 def gpu_max_util():
     return float(os.environ.get("AGENT_BUILD_GPU_MAX_UTIL", "100"))
 
@@ -659,6 +670,8 @@ def queue_block(job, others, now):
             on = j.get("blocked_on")
             if j.get("mode") == ZERO_CONTENTION:
                 return j, {}
+            if job.get("mode") == BURST and on == "memory":
+                continue
             if job.get("mode") == BURST and j.get("mode") is None and overlap == {GPU}:
                 bound = bound_for_burst(job, j, others, now)
                 if bound is not None:
@@ -666,7 +679,7 @@ def queue_block(job, others, now):
                     continue
             if on in job["slots"]:
                 return j, {}
-            if on is None or reserved(j, now):
+            if on in (None, "memory") or reserved(j, now):
                 bound = bound_for_pass(job, j, others, now)
                 if bound is None:
                     return j, {}
@@ -733,12 +746,15 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
             return 2
     eff_gpu_pct = float(gpu_pct) if GPU in need else 0.0
     eff_cpu_pct = default_cpu_pct(need) if cpu_pct is None else float(cpu_pct)
+    memory_floor = floor_pct()
+    share_floor = gpu_share_floor_pct() if mode != BURST and GPU in need and eff_gpu_pct < 100 else memory_floor
     label = "%s in %s" % (os.path.basename(cmd[0]), os.getcwd())
     job_path = os.path.join(d, "job.%d" % me)
     cancel_path = os.path.join(d, "cancel.%d" % me)
     preempt_path = os.path.join(d, "preempt.%d" % me)
     job = {"pid": me, "slots": need, "label": label, "preemptible": preemptible,
            "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason,
+           "memory_floors": (memory_floor, share_floor),
            "gpu_pct": eff_gpu_pct, "cpu_pct": eff_cpu_pct}
     if mode:
         job["mode"] = mode
@@ -767,22 +783,22 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
 
     def try_all(others, now, passed):
         """Called under budget.guard. Take every slot or none; return what is in the way."""
+        running = [j for j in others if j["state"] == "running"]
+        running_gpu = [j for j in running if GPU in j["slots"]]
+        recent_gb = sum(max(0, j.get("mem_gb") or 0) for j in running if now - j["since"] < 60)
+        memory_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "memory"] if mode == BURST else []
+        mem = memory() if memory_waiters else None
+        if mem:
+            # A waiter's last poll can predate memory recovery. Restore its reservation
+            # for this decision as soon as the same snapshot clears its memory gate.
+            recovered = {j["pid"] for j in memory_waiters if memory_block(j, mem, recent_gb, running_gpu) is None}
+            others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
         waiter, ahead_of = queue_block(job, others, now)
         if waiter is not None:
             return ("queue", waiter)
-        running = [j for j in others if j["state"] == "running"]
-        running_gpu = [j for j in running if GPU in j["slots"]]
-        # Memory floor (tighter floor when sharing the GPU concurrently with another running GPU job).
-        sharing_gpu = mode != BURST and GPU in need and eff_gpu_pct < 100.0 and bool(running_gpu)
-        min_mem_pct = gpu_share_floor_pct() if sharing_gpu else floor_pct()
-        mem = memory()
-        if mem:
-            recent = sum(max(0, j.get("mem_gb") or 0) for j in running if now - j["since"] < 60)
-            left = mem[0] - (recent + (mem_gb or 0)) * GIB
-            if left < min_mem_pct / 100 * mem[1]:
-                return ("memory", (100.0 * mem[0] / mem[1], min_mem_pct))
-        elif mode == BURST:
-            return ("memory_unknown", None)
+        block = memory_block(job, mem if memory_waiters else memory(), recent_gb, running_gpu)
+        if block is not None:
+            return block
         taken = []
         for s in need:
             if s == GPU:
@@ -855,7 +871,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 block = try_all(live.values(), started, passed)
                 if block is None:
                     break
-                on = {"cpu": "cpu", "gpu_hw": GPU}.get(block[0])
+                on = {"cpu": "cpu", "gpu_hw": GPU, "memory": "memory"}.get(block[0])
                 if block[0] == "slot":
                     on = block[1]
                 if job.get("blocked_on") != on:

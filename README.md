@@ -159,8 +159,9 @@ renderer and memory readings alongside the declared budget.
 
 Bursts queue ahead of fresh batch jobs and yield to waiting `--zero-contention`
 jobs. At the reservation deadline, a batch waiter can take its turn ahead of
-new bursts. A burst can still use hardware headroom if existing GPU holders
-keep the earlier waiter out and the burst fits before the earliest holder
+new bursts. A burst can pass a memory-stalled waiter while the waiter still
+fails its own memory check. A burst can still use hardware headroom if existing
+GPU holders keep the earlier waiter out and the burst fits before the earliest holder
 limit with a 30-second margin. The burst limit defaults to 90 seconds. Set a
 custom limit of up to five minutes with `--max-minutes N REASON`. At the limit,
 the wrapper kills the burst's process group and exits 75.

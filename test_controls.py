@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -66,6 +67,7 @@ class Controls(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BUILD")}
         self.env.update(AGENT_BUILD_DIR=tmp.name, AGENT_BUILD_MIN_FREE_PCT="0",
                         AGENT_BUILD_TEST_GPU_HW="device=2,renderer=1,tiler=1,in_use_gb=3.2")
+        self.command = [sys.executable, AB]
         self.children = []
         self.addCleanup(self.stop_children)
 
@@ -78,13 +80,13 @@ class Controls(unittest.TestCase):
             proc.stderr.close()
 
     def start(self, *args):
-        proc = subprocess.Popen([sys.executable, AB, *args], cwd=self.d, env=self.env,
+        proc = subprocess.Popen([*self.command, *args], cwd=self.d, env=self.env,
                                 stderr=subprocess.PIPE, text=True)
         self.children.append(proc)
         return proc
 
     def ctl(self, *args, code=0):
-        result = subprocess.run([sys.executable, AB, *map(str, args)], cwd=self.d, env=self.env,
+        result = subprocess.run([*self.command, *map(str, args)], cwd=self.d, env=self.env,
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, code, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -173,6 +175,51 @@ class Controls(unittest.TestCase):
         self.assertIn("memory:", self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
         self.env["AGENT_BUILD_MIN_FREE_PCT"] = "0"
         self.assertIn("memory:", self.ctl("--gpu-burst", "--mem", "1000000", "--max-wait", "0", "true", code=69))
+
+    def test_burst_passes_aged_waiter_only_while_memory_stalls_it(self):
+        self.command = [sys.executable, "-c", """
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+import sys
+
+loader = SourceFileLoader("agent_build", sys.argv[1])
+ab = module_from_spec(spec_from_loader(loader.name, loader))
+loader.exec_module(ab)
+ab.memory = lambda: (int(Path("free-memory").read_text()) * ab.GIB, 100 * ab.GIB)
+sys.exit(ab.main(sys.argv[2:]))
+""", AB]
+        self.env.update(AGENT_BUILD_MIN_FREE_PCT="10", AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT="20",
+                        AGENT_BUILD_TEST_GPU_HW="device=62", AGENT_BUILD_STRICT_AFTER="0")
+        free_memory = self.d / "free-memory"
+        free_memory.write_text("15")
+        trainer = self.hold("trainer", "--gpu-share")
+        queued = self.start("--gpu-share", sys.executable, "-c", HOLD, "queued-trainer")
+        until(lambda: self.record(queued, "waiting").get("blocked_on") == "memory")
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.assertIn("memory:", self.ctl("--gpu-burst", "--mem", "6", "--max-wait", "0", "true", code=69))
+
+        # Freeze the waiter's last observation so a fresh burst sees the old queue record.
+        with ab.budget_guard(self.d):
+            queued.send_signal(signal.SIGSTOP)
+            os.waitpid(queued.pid, os.WUNTRACED)
+        try:
+            bench = self.start("--zero-contention", "true")
+            self.record(bench, "waiting")
+            self.assertIn("pid %d, which is ahead" % bench.pid,
+                          self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+            self.ctl("--cancel", bench.pid, "regression check complete")
+            self.assertEqual(bench.wait(timeout=20), 75)
+
+            free_memory.write_text("20")
+            self.assertEqual(self.record(queued, "waiting")["blocked_on"], "memory")
+            self.assertIn("pid %d, which is ahead" % queued.pid,
+                          self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+        finally:
+            queued.send_signal(signal.SIGCONT)
+        self.ready("queued-trainer")
+        self.release("queued-trainer", queued)
+        self.release("trainer", trainer)
 
     def test_burst_waits_for_exclusive_gpu(self):
         self.hold("exclusive", "--gpu")
