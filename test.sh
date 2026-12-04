@@ -8,7 +8,7 @@ export AGENT_BUILD_DIR="$T" AGENT_BUILD_MIN_FREE_PCT=0 AGENT_BUILD_GPU_SHARE_MIN
 export AGENT_BUILD_TEST_MEM_PRESSURE=1 AGENT_BUILD_TEST_LOAD=0
 unset AGENT_BUILD_HELD AGENT_BUILD_ENV AGENT_BUILD_GPU_PIDFILE AGENT_BUILD_GPU_ENV AGENT_BUILD_LIMITS AGENT_BUILD_MAX_WAIT
 unset AGENT_BUILD_STRICT_AFTER AGENT_BUILD_PASS_MAX AGENT_BUILD_MAX_MEM_PRESSURE AGENT_BUILD_MAX_LOAD
-unset AGENT_BUILD_QOS AGENT_BUILD_IO_POLICY AGENT_BUILD_NICE
+unset AGENT_BUILD_QOS AGENT_BUILD_NICE
 fail=0
 check() { if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 has() { if [[ "$2" == *"$3"* ]]; then echo "ok   $1"; else echo "FAIL $1: '$2' lacks '$3'"; fail=1; fi; }
@@ -171,6 +171,7 @@ release
 # small queue (check_queue.py visits every state), and a checker that would not notice one.
 python3 "$here/check_queue.py" >"$T/model.out" 2>&1; check "no small queue gets stuck, starves a job or lengthens a worst wait" "$?" 0
 python3 "$here/check_queue.py" --self-test >"$T/mutants.out" 2>&1; check "the checker catches the broken ordering rules" "$?" 0
+python3 "$here/check_queue.py" --fuzz 500 --seed 1 >"$T/fuzz.out" 2>&1; check "randomized state-machine fuzzing finds zero safety or liveness violations" "$?" 0
 python3 "$here/test_controls.py"; check "priority, live reordering and cooperative preemption" "$?" 0
 
 [[ $fail == 0 ]] && echo "all checks passed" || echo "SOME CHECKS FAILED"

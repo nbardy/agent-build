@@ -32,6 +32,14 @@ a `gpu-burst` render (`50%`, pushing declared GPU to `150%/100%`), `heavy` + `li
 - Added a 1-minute host load-average admission cap (`AGENT_BUILD_MAX_LOAD`, default `3.0 × cores`) for non-burst `heavy`/`sim` jobs, leaving `--gpu-burst` and `--light` able to slip through when memory pressure is normal.
 - Extended the `--mem` warmup reservation window from 60s to 120s for GPU jobs.
 
+**Follow-up audit & formal verification.** Reviewing the new gates against `check_queue.py`'s model exposed four concrete issues, all fixed and pulled under direct model-checker + fuzzer coverage:
+
+1. Mapping `"load"` to `blocked_on="cpu"` caused an aged load-stalled `heavy`/`sim` waiter to block `--light` and `--gpu-burst` via the cross-slot CPU reservation rule. Extracted pure `cpu_admission_block`, `load_admission_block`, and `blocked_on_for` (`"load" -> "load"`), and mirrored `memory_waiters` recovery for `load_waiters` when load drops.
+2. `memory_block()` assumed `job["memory_floors"]` existed (a `KeyError` risk against older live wrappers); defaulted safely via `.get(...)`.
+3. `memory()` spawned `sysctl -n hw.memsize` on every poll and ran `vm_stat` even during pressure storms; switched total RAM to zero-subprocess `os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")` and short-circuited `vm_stat` when `memory_pressure() > cap`.
+4. Removed redundant `AGENT_BUILD_IO_POLICY` (disk I/O policy now derives cleanly from `AGENT_BUILD_QOS` + `--light`).
+5. Expanded `check_queue.py` with an exhaustive `cpu-budget` scenario (12,459 states), resource-gate checks (load isolation + kernel pressure), 3 new `--self-test` mutants (9 total, catching `"load" -> "cpu"`, CPU-waiter starvation, and burst pressure bypass), and a `--fuzz` randomized state-machine fuzzer covering bumps, demotes, preempts, load/pressure spikes, and full queue drain liveness.
+
 ## 25 Nov 2026: running ahead seen live, and a free slot it did not rescue
 
 **Seen.** The first job to run ahead in real use, a light static check declared at 8 minutes:

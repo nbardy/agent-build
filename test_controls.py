@@ -458,15 +458,16 @@ signal.pause()
             "Anonymous pages:                         604000.\n"
         )
         total = 24 * ab.GIB
-        calls = [
-            subprocess.CompletedProcess([], 0, stdout=str(total) + "\n"),
-            subprocess.CompletedProcess([], 0, stdout=vm_out),
-        ]
-        with patch.object(ab.sys, "platform", "darwin"), patch.object(ab.subprocess, "run", side_effect=calls):
+        page = 16384
+        def fake_sysconf(name):
+            return total // page if name == "SC_PHYS_PAGES" else page
+        with (patch.object(ab.sys, "platform", "darwin"),
+              patch.object(ab.os, "sysconf", side_effect=fake_sysconf),
+              patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=vm_out))):
             avail, tot = ab.memory()
         self.assertEqual(tot, total)
         # free (100000) + purgeable (1000) + min(404000, 100000) // 2 = 151000 pages (not 505000).
-        self.assertEqual(avail, 151000 * 16384)
+        self.assertEqual(avail, 151000 * page)
 
     def test_memory_pressure_blocks_all_classes_including_burst(self):
         self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
@@ -491,6 +492,14 @@ signal.pause()
                       self.ctl("--sim", "--max-wait", "0", "true", code=69))
         self.ctl("--light", "--max-wait", "0", "true")
         self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        # An aged heavy waiter blocked on host load must NOT block --light or --gpu-burst via CPU budget.
+        self.env["AGENT_BUILD_STRICT_AFTER"] = "0"
+        heavy = self.start("--heavy", "true")
+        until(lambda: self.record(heavy, "waiting").get("blocked_on") == "load")
+        self.ctl("--light", "--max-wait", "0", "true")
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.ctl("--cancel", heavy.pid, "load test done")
+        self.assertEqual(heavy.wait(timeout=20), 75)
         self.assertIn("host load 25.5 (1m) (heavy/sim start below 20.0)", self.ctl("--status"))
         self.env["AGENT_BUILD_MAX_LOAD"] = "0"
         self.ctl("--max-wait", "0", "true")

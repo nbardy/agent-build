@@ -4,8 +4,10 @@
     ./check_queue.py              all scenarios
     ./check_queue.py incident     one scenario
     ./check_queue.py --self-test  deliberately broken policies; each must be caught
+    ./check_queue.py --fuzz [N]   randomized state-machine fuzzer against the real admission gates
 
-This checker calls `queue_block` and `gpu_admission_block` from the agent-build file beside it.
+This checker calls `queue_block`, `gpu_admission_block`, `cpu_admission_block`,
+`load_admission_block`, `memory_block`, and `blocked_on_for` from the agent-build file beside it.
 It visits every reachable state of the small machine around those rules:
 
     a client is idle, waiting or running;
@@ -33,6 +35,7 @@ foreign locks, benchmark settling, sleep, queue edits and wrapper failures are o
 import importlib.machinery
 import importlib.util
 import os
+import random
 import sys
 from collections import deque
 from functools import lru_cache
@@ -49,9 +52,14 @@ _loader.exec_module(ab)
 TICK, NOW = 30, 10 ** 9
 STRICT_TICKS = 2
 os.environ["AGENT_BUILD_STRICT_AFTER"] = str(STRICT_TICKS * TICK)  # a waiter reserves all its slots after a minute
-H, G, S = ab.HEAVY, ab.GPU, ab.SIM
+H, L, G, S = ab.HEAVY, ab.LIGHT, ab.GPU, ab.SIM
 
 os.environ["AGENT_BUILD_GPU_MAX_UTIL"] = "90"
+os.environ["AGENT_BUILD_CPU_MAX_UTIL"] = "100"
+os.environ["AGENT_BUILD_MAX_LOAD"] = "30"
+os.environ["AGENT_BUILD_MIN_FREE_PCT"] = "10"
+os.environ["AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT"] = "20"
+os.environ["AGENT_BUILD_MAX_MEM_PRESSURE"] = "1"
 
 
 class Client(NamedTuple):
@@ -61,6 +69,7 @@ class Client(NamedTuple):
     gpu_pct: float = 100.0
     mode: str = None
     repeat: bool = True
+    cpu_pct: float = None
 
 
 # At a 90% cap, a 90% trainer fills the budget and a 10% burst needs hardware headroom
@@ -83,6 +92,12 @@ SCENARIOS = {
     "priority": {"batch": Client((H,), 1, -1), "urgent": Client((H,), 1, 1), "next": Client((H,), 1, 1)},
     "burst-vs-zero-contention": {"train": TRAIN, "benchmark": BENCHMARK, **BURSTS},
     "burst-vs-batch": {"train": TRAIN, "batch": TRAIN._replace(limit_min=120), **BURSTS},
+    # Disjoint slots competing for the 100% cooperative CPU budget: repeating light jobs must not
+    # starve an aged heavy waiter that needs 50% CPU while sim holds 60%.
+    "cpu-budget": {"sim": Client((S,), 2, cpu_pct=60),
+                   "heavy": Client((H,), 2, cpu_pct=50),
+                   "light-a": Client((L,), 1, cpu_pct=30),
+                   "light-b": Client((G,), 1, gpu_pct=50, cpu_pct=30)},
 }
 
 
@@ -98,7 +113,9 @@ def explore(clients):
     spec = [clients[n] for n in names]
 
     records = [{"pid": i + 1, "slots": [s for s in ab.SLOTS if s in c.slots],
-                "limit_min": c.limit_min, "mode": c.mode, "gpu_pct": c.gpu_pct} for i, c in enumerate(spec)]
+                "limit_min": c.limit_min, "mode": c.mode, "gpu_pct": c.gpu_pct,
+                "cpu_pct": ab.default_cpu_pct(c.slots) if c.cpu_pct is None else c.cpu_pct}
+               for i, c in enumerate(spec)]
 
     @lru_cache(maxsize=None)
     def slot_results(i, running):
@@ -139,6 +156,7 @@ def explore(clients):
         st, order = state
         live = {i: job(st, order, i) for i, c in enumerate(st) if c[0] in ("wait", "run")}
         running = tuple(i for i, c in enumerate(st) if c[0] == "run")
+        running_jobs = [live[k] for k in running]
         out = []
         for i, c in enumerate(st):
             if c[0] == "idle":
@@ -147,11 +165,19 @@ def explore(clients):
             elif c[0] == "run":
                 out.append(("finish " + names[i], (stale(st[:i] + (finished[i],) + st[i + 1:]), order)))
             elif c[0] == "wait" and not c[3]:
-                waiter, _ = ab.queue_block(live[i], [j for k, j in live.items() if k != i], NOW)
-                for on in (None,) if waiter is not None else slot_results(i, running):
+                others = [j for k, j in live.items() if k != i]
+                waiter, _ = ab.queue_block(live[i], others, NOW)
+                outcomes = (None,) if waiter is not None else slot_results(i, running)
+                for on in outcomes:
                     if on == "go":
-                        started = st[:i] + (("run", 0),) + st[i + 1:]
-                        out.append(("start " + names[i], (stale(started), tuple(k for k in order if k != i))))
+                        post = ab.cpu_admission_block(live[i], others, running_jobs, NOW)
+                        if post is None:
+                            started = st[:i] + (("run", 0),) + st[i + 1:]
+                            out.append(("start " + names[i], (stale(started), tuple(k for k in order if k != i))))
+                        else:
+                            pub = ab.blocked_on_for(post)
+                            tried = st[:i] + (("wait", c[1], pub, True),) + st[i + 1:]
+                            out.append(("try " + names[i], (tried, order)))
                     else:
                         tried = st[:i] + (("wait", c[1], on, True),) + st[i + 1:]
                         # A record write does not open a slot. In the GPU queues both
@@ -307,9 +333,10 @@ def check(which, show=True):
         say("%s: %s" % (title, ", ".join("%s=%s/%gm" % (n, c.mode or ab.names(c.slots), c.limit_min) for n, c in clients.items())))
         rows = {}
         gpu_modes = any(c.mode for c in clients.values())
+        cpu_only = title == "cpu-budget"
         # The GPU-only waiters share the same slot and a benchmark reserves all slots
         # immediately. Neither can lend a slot through the legacy PASS_MAX policy.
-        for pass_max in ("0",) if gpu_modes else ("0", "1", "2"):
+        for pass_max in ("0",) if gpu_modes or cpu_only else ("0", "1", "2"):
             os.environ["AGENT_BUILD_PASS_MAX"] = pass_max
             names, spec, graph, parent = explore(clients)
             problem = stuck(names, spec, graph, parent)
@@ -342,6 +369,247 @@ def check(which, show=True):
     return problems
 
 
+def check_resource_gates():
+    """Verify host-load isolation and kernel memory-pressure gates directly against real admission."""
+    problems = []
+    # 1. An aged heavy waiter stalled on host load must NOT block --light or --gpu-burst,
+    #    while still blocking itself at high load and starting once load recovers.
+    heavy = {"pid": 1, "slots": [H], "state": "waiting", "seq": 1, "since": NOW - STRICT_TICKS * TICK,
+             "strict_at": NOW, "priority": 0, "cpu_pct": 50.0, "gpu_pct": 0.0, "limit_min": 30.0,
+             "memory_floors": (10.0, 10.0)}
+    load_blk = ab.load_admission_block(heavy, 40.0)
+    if load_blk is None:
+        problems.append("LOAD_VIOLATION: heavy was admitted at 1m load 40.0 > 30.0")
+    else:
+        heavy["blocked_on"] = ab.blocked_on_for(load_blk)
+    light = {"pid": 2, "slots": [L], "state": "waiting", "seq": 2, "since": NOW,
+             "strict_at": NOW + STRICT_TICKS * TICK, "priority": 0, "cpu_pct": 30.0, "gpu_pct": 0.0,
+             "limit_min": 10.0, "memory_floors": (10.0, 10.0)}
+    burst = {"pid": 3, "slots": [G], "state": "waiting", "seq": 3, "since": NOW,
+             "strict_at": NOW + STRICT_TICKS * TICK, "priority": 0, "cpu_pct": 5.0, "gpu_pct": 10.0,
+             "mode": ab.BURST, "limit_min": 1.5, "memory_floors": (10.0, 10.0)}
+    for name, candidate in (("light", light), ("burst", burst)):
+        if ab.queue_block(candidate, [heavy], NOW)[0] is not None:
+            problems.append("LOAD_ISOLATION: %s blocked in queue_block by load-stalled heavy" % name)
+        if ab.cpu_admission_block(candidate, [heavy], [], NOW) is not None:
+            problems.append("LOAD_ISOLATION: %s blocked in cpu_admission_block by aged load-stalled heavy" % name)
+        if ab.load_admission_block(candidate, 40.0) is not None:
+            problems.append("LOAD_ISOLATION: %s blocked directly by load_admission_block at load 40.0" % name)
+    if ab.load_admission_block(heavy, 15.0) is not None:
+        problems.append("LOAD_RECOVERY: heavy still blocked after load recovered to 15.0")
+
+    # 2. Kernel memory pressure (warning/critical) must block EVERY class including --gpu-burst,
+    #    while at normal pressure + 15% free RAM a burst passes a 20%-floor shared waiter and yields at 25%.
+    train = {"pid": 10, "slots": [G], "state": "running", "seq": 0, "since": NOW - 60,
+             "gpu_pct": 50.0, "cpu_pct": 5.0, "limit_min": 60.0}
+    share = {"pid": 11, "slots": [G], "state": "waiting", "seq": 1, "since": NOW - STRICT_TICKS * TICK,
+             "strict_at": NOW, "priority": 0, "gpu_pct": 50.0, "cpu_pct": 5.0, "limit_min": 60.0,
+             "memory_floors": (10.0, 20.0), "blocked_on": "memory"}
+    for pressure in (2, 4):
+        for name, candidate in (("heavy", heavy), ("share", share), ("burst", burst)):
+            if ab.memory_block(candidate, (50 * ab.GIB, 100 * ab.GIB), 0, [train], pressure=pressure) is None:
+                problems.append("PRESSURE_VIOLATION: %s admitted at pressure level %d" % (name, pressure))
+    if ab.memory_block(share, (15 * ab.GIB, 100 * ab.GIB), 0, [train], pressure=1) is None:
+        problems.append("MEMORY_FLOOR: shared gpu waiter admitted at 15% < 20% share floor")
+    if ab.memory_block(burst, (15 * ab.GIB, 100 * ab.GIB), 0, [train], pressure=1) is not None:
+        problems.append("BURST_HEADROOM: burst blocked at 15% free and normal pressure")
+    if ab.memory_block(share, (25 * ab.GIB, 100 * ab.GIB), 0, [train], pressure=1) is not None:
+        problems.append("MEMORY_RECOVERY: shared gpu waiter still blocked at 25% free and normal pressure")
+    return problems
+
+
+def try_admit(job, others, now, hw_pct, load1, mem_pct, pressure):
+    """Mirror run().try_all() using the exact pure admission primitives in agent-build."""
+    running = [j for j in others if j["state"] == "running"]
+    running_gpu = [j for j in running if G in j["slots"]]
+    mem = (int(mem_pct * ab.GIB), 100 * ab.GIB)
+    recent_gb = sum(max(0.0, j.get("mem_gb") or 0.0) for j in running
+                    if now - j["since"] < (120 if G in j["slots"] else 60))
+    if job.get("mode") == ab.BURST:
+        recovered_mem = {j["pid"] for j in others if j["state"] == "waiting" and j.get("blocked_on") == "memory"
+                         and ab.memory_block(j, mem, recent_gb, running_gpu, pressure) is None}
+        recovered_load = {j["pid"] for j in others if j["state"] == "waiting" and j.get("blocked_on") == "load"
+                          and ab.load_admission_block(j, load1) is None}
+        recovered = recovered_mem | recovered_load
+        if recovered:
+            others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
+    waiter, _ = ab.queue_block(job, others, now)
+    if waiter is not None:
+        return ("queue", waiter)
+    blk = ab.memory_block(job, mem, recent_gb, running_gpu, pressure)
+    if blk is not None:
+        return blk
+    held = {s for r in running for s in r["slots"] if s != G}
+    for s in job["slots"]:
+        if s == G:
+            ceiling = 85.0 if job.get("mode") == ab.BURST else None
+            blk = ab.gpu_admission_block(job["gpu_pct"], running_gpu, ceiling, lambda: {"device_pct": hw_pct})
+            if blk is not None:
+                return blk
+        elif s in held:
+            return ("slot", s)
+    return ab.cpu_admission_block(job, others, running, now) or ab.load_admission_block(job, load1)
+
+
+def fuzz(traces=500, seed=1):
+    """Randomized state-machine fuzzer over all classes, priorities, bumps, preempts, load & pressure."""
+    rng = random.Random(seed)
+    profiles = [
+        ((H,), 4.0, 50.0, 0.0, None),
+        ((L,), 2.0, 20.0, 0.0, None),
+        ((S,), 4.0, 60.0, 0.0, None),
+        ((G,), 4.0, 5.0, 100.0, None),
+        ((G,), 4.0, 5.0, 50.0, None),
+        ((H, G), 3.0, 50.0, 100.0, None),
+        ((G,), 1.5, 5.0, 10.0, ab.BURST),
+        (ab.SLOTS, 2.0, 95.0, 100.0, ab.ZERO_CONTENTION),
+    ]
+    for t in range(traces):
+        n_clients = rng.randint(4, 7)
+        now, seq = float(NOW), 0
+        clients = []
+        for idx in range(n_clients):
+            slots, lim, cpu_pct, gpu_pct, mode = rng.choice(profiles)
+            share_floor = 20.0 if mode != ab.BURST and G in slots and gpu_pct < 100 else 10.0
+            clients.append({
+                "pid": idx + 1, "slots": list(slots), "limit_min": lim, "mode": mode,
+                "cpu_pct": cpu_pct, "gpu_pct": gpu_pct, "mem_gb": rng.choice([0.0, 0.0, 4.0]),
+                "memory_floors": (10.0, share_floor), "state": "idle", "seq": 0, "since": now,
+                "strict_at": now, "priority": 0, "blocked_on": None,
+            })
+
+        def check_safety(admitted=None, pressure=1, load1=0.0):
+            running = [c for c in clients if c["state"] == "running"]
+            for s in (H, L, S):
+                holders = [c["pid"] for c in running if s in c["slots"]]
+                if len(holders) > 1:
+                    return "trace %d: slot %s held concurrently by %s" % (t, s, holders)
+            benches = [c["pid"] for c in running if c["mode"] == ab.ZERO_CONTENTION]
+            if benches and len(running) > 1:
+                return "trace %d: zero-contention %s overlapped with %s" % (t, benches, [c["pid"] for c in running])
+            rgpu = [c for c in running if G in c["slots"]]
+            if len([c for c in rgpu if c["mode"] == ab.BURST]) > 1:
+                return "trace %d: overlapping bursts" % t
+            if any(c["gpu_pct"] >= 100.0 for c in rgpu) and len(rgpu) > 1:
+                return "trace %d: exclusive gpu overlapped with %s" % (t, [c["pid"] for c in rgpu])
+            if admitted is not None:
+                if pressure > 1:
+                    return "trace %d: job %d admitted under pressure %d" % (t, admitted["pid"], pressure)
+                if (admitted["mode"] not in (ab.BURST, ab.ZERO_CONTENTION)
+                        and (H in admitted["slots"] or S in admitted["slots"]) and load1 > 30.0):
+                    return "trace %d: job %d admitted at host load %.1f" % (t, admitted["pid"], load1)
+                if len(running) > 1 and admitted["cpu_pct"] > 0:
+                    used = sum(c["cpu_pct"] for c in running)
+                    if used > 100.0 + 1e-6:
+                        return "trace %d: cpu budget exceeded (%.1f%%)" % (t, used)
+            return None
+
+        hw_pct, load1, mem_pct, pressure = 10.0, 5.0, 50.0, 1
+        for _step in range(80):
+            op = rng.choice(["arrive", "poll", "poll", "poll", "finish", "tick", "env", "reorder", "preempt"])
+            if op == "env":
+                hw_pct = rng.choice([10.0, 60.0, 95.0])
+                load1 = rng.choice([5.0, 20.0, 40.0])
+                mem_pct = rng.choice([8.0, 15.0, 35.0, 60.0])
+                pressure = rng.choice([1, 1, 1, 2, 4])
+            elif op == "arrive":
+                idle = [c for c in clients if c["state"] == "idle"]
+                if idle:
+                    c = rng.choice(idle)
+                    rank = rng.choice([-1, 0, 0, 1])
+                    peers = [j for j in clients if j["state"] == "waiting" and (rank == -1 or j["priority"] == rank)]
+                    seq += 1
+                    c.update(state="waiting", priority=rank, seq=seq, since=now,
+                             strict_at=ab.aging_deadline(peers, now), blocked_on=None)
+            elif op == "finish":
+                running = [c for c in clients if c["state"] == "running"]
+                if running:
+                    rng.choice(running).update(state="idle", blocked_on=None)
+            elif op == "reorder":
+                waiting = [c for c in clients if c["state"] == "waiting"]
+                if waiting:
+                    c = rng.choice(waiting)
+                    bump = rng.choice([True, False])
+                    rank = 1 if bump else -1
+                    peers = [j for j in waiting if j is not c and (not bump or j["priority"] == rank)]
+                    if bump:
+                        new_seq = min(j["seq"] for j in waiting) - 1
+                    else:
+                        seq += 1
+                        new_seq = seq
+                    c.update(priority=rank, seq=new_seq, strict_at=ab.aging_deadline(peers, now, front=bump))
+            elif op == "preempt":
+                running = [c for c in clients if c["state"] == "running" and c["mode"] != ab.ZERO_CONTENTION]
+                if running:
+                    c = rng.choice(running)
+                    peers = [j for j in clients if j["state"] == "waiting"]
+                    seq += 1
+                    c.update(state="waiting", priority=-1, seq=seq, since=now,
+                             strict_at=ab.aging_deadline(peers, now), blocked_on=None)
+            elif op == "tick":
+                now += TICK
+                for c in clients:
+                    if c["state"] == "running" and now - c["since"] >= c["limit_min"] * 60:
+                        c.update(state="idle", blocked_on=None)
+            elif op == "poll":
+                waiting = [c for c in clients if c["state"] == "waiting"]
+                if waiting:
+                    c = rng.choice(waiting)
+                    others = [j for j in clients if j is not c and j["state"] in ("waiting", "running")]
+                    blk = try_admit(c, others, now, hw_pct, load1, mem_pct, pressure)
+                    if blk is None:
+                        c.update(state="running", since=now, blocked_on=None)
+                        err = check_safety(admitted=c, pressure=pressure, load1=load1)
+                        if err:
+                            return err
+                    else:
+                        c["blocked_on"] = ab.blocked_on_for(blk)
+            err = check_safety()
+            if err:
+                return err
+
+        # Drain liveness check: once external resources recover and arrivals stop, every queued job must finish.
+        for _drain in range(400):
+            active = [c for c in clients if c["state"] != "idle"]
+            if not active:
+                break
+            progressed = False
+            for c in sorted((j for j in clients if j["state"] == "waiting"), key=lambda j: ab.queue_key(j, now)):
+                others = [j for j in clients if j is not c and j["state"] in ("waiting", "running")]
+                blk = try_admit(c, others, now, hw_pct=0.0, load1=0.0, mem_pct=80.0, pressure=1)
+                if blk is None:
+                    c.update(state="running", since=now, blocked_on=None)
+                    err = check_safety(admitted=c, pressure=1, load1=0.0)
+                    if err:
+                        return err
+                    progressed = True
+                else:
+                    c["blocked_on"] = ab.blocked_on_for(blk)
+            if not progressed:
+                running = [c for c in clients if c["state"] == "running"]
+                if not running:
+                    # One extra poll round clears any stale blocked_on records before declaring deadlock.
+                    for c in [j for j in clients if j["state"] == "waiting"]:
+                        others = [j for j in clients if j is not c and j["state"] in ("waiting", "running")]
+                        blk = try_admit(c, others, now, hw_pct=0.0, load1=0.0, mem_pct=80.0, pressure=1)
+                        if blk is None:
+                            c.update(state="running", since=now, blocked_on=None)
+                            progressed = True
+                        else:
+                            c["blocked_on"] = ab.blocked_on_for(blk)
+                    if not progressed:
+                        return "trace %d: STUCK during drain with waiters %s" % (
+                            t, [(c["pid"], c["slots"], c["blocked_on"]) for c in clients if c["state"] == "waiting"])
+                else:
+                    now += TICK
+                    for c in running:
+                        if now - c["since"] >= c["limit_min"] * 60:
+                            c.update(state="idle", blocked_on=None)
+        else:
+            return "trace %d: failed to drain within 400 steps" % t
+    return None
+
+
 # Broken policies the checker must catch. If one of these passes, the checker is blind there and its
 # "no problems" on the real policy means nothing.
 def _no_order(job, others, now):
@@ -369,6 +637,9 @@ def _pass_without_end(job, waiter, others, now):
 
 _queue_block = ab.queue_block
 _gpu_admission_block = ab.gpu_admission_block
+_cpu_admission_block = ab.cpu_admission_block
+_memory_block = ab.memory_block
+_blocked_on_for = ab.blocked_on_for
 
 
 def _burst_ignores_benchmark(job, others, now):
@@ -383,6 +654,18 @@ def _overlapping_bursts(gpu_pct, running_gpu, ceiling, read_hw):
     return _gpu_admission_block(gpu_pct, running_gpu, ceiling, read_hw)
 
 
+def _cpu_ignores_aged_waiter(job, others, running, now):
+    return _cpu_admission_block(job, [], running, now)
+
+
+def _load_mapped_to_cpu(block):
+    return "cpu" if block[0] == "load" else _blocked_on_for(block)
+
+
+def _burst_ignores_pressure(job, mem, recent_gb, running_gpu, pressure=None):
+    return _memory_block(job, mem, recent_gb, running_gpu, None if job.get("mode") == ab.BURST else pressure)
+
+
 MUTANTS = [
     ("priority", "a later job may overtake on the same slot", "queue_block", _no_order, "STARVED"),
     ("two-lanes", "a waiter for several slots reserves nothing", "queue_block", _no_reservation, "STARVED"),
@@ -391,6 +674,12 @@ MUTANTS = [
     ("burst-vs-zero-contention", "bursts ignore a waiting benchmark", "queue_block", _burst_ignores_benchmark,
      "benchmark still waiting"),
     ("burst-vs-zero-contention", "two bursts may share the GPU", "gpu_admission_block", _overlapping_bursts, "OVERLAP"),
+    ("cpu-budget", "CPU budget ignores an aged CPU-blocked waiter", "cpu_admission_block", _cpu_ignores_aged_waiter,
+     "STARVED"),
+    ("resource-gates", "host-load blocker is published as cpu", "blocked_on_for", _load_mapped_to_cpu,
+     "LOAD_ISOLATION"),
+    ("resource-gates", "bursts ignore kernel memory pressure", "memory_block", _burst_ignores_pressure,
+     "PRESSURE_VIOLATION"),
 ]
 
 
@@ -400,7 +689,7 @@ def self_test():
         real = getattr(ab, name)
         setattr(ab, name, broken)
         try:
-            found = check([scenario], show=False)
+            found = check_resource_gates() if scenario == "resource-gates" else check([scenario], show=False)
         finally:
             setattr(ab, name, real)
         hit = [p for p in found if p.startswith(expect) or p.startswith("STARVED") and expect in p]
@@ -412,10 +701,21 @@ def self_test():
 def main(args):
     if args == ["--self-test"]:
         return 1 if self_test() else 0
+    if args and args[0] == "--fuzz":
+        traces = int(args[1]) if len(args) > 1 and args[1].isdigit() else 500
+        seed = int(args[args.index("--seed") + 1]) if "--seed" in args else 1
+        problem = fuzz(traces=traces, seed=seed)
+        if problem:
+            print("FUZZ FAILED: " + problem)
+            return 1
+        print("fuzz ok: %d randomized traces (seed %d), zero safety or liveness violations" % (traces, seed))
+        return 0
     problems = check(args or list(SCENARIOS))
+    if not args:
+        problems += check_resource_gates()
     for p in problems:
         print(p)
-    print("PROBLEMS FOUND (above)" if problems else "no stuck state, no starvation, no burst overlap, no longer worst wait with PASS_MAX")
+    print("PROBLEMS FOUND (above)" if problems else "no stuck state, no starvation, no burst overlap, no gate violations, no longer worst wait with PASS_MAX")
     return 1 if problems else 0
 
 

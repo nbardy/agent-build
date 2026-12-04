@@ -299,8 +299,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | `AGENT_BUILD_MAX_MEM_PRESSURE` | Highest allowed macOS `kern.memorystatus_vm_pressure_level` (`1` normal, `2` warning, `0` off) | 1 (0 if min free is 0) |
 | `AGENT_BUILD_MAX_LOAD` | 1-minute host load average cap for non-burst `heavy`/`sim` admission; `0` turns it off | `3.0 × cores` |
 | `AGENT_BUILD_NICE` | CPU niceness for non-light managed jobs (`--light` uses 10, `--zero-contention` uses 0) | 5 |
-| `AGENT_BUILD_QOS` | macOS `taskpolicy -c` QoS clamp (`utility`, `background`, `maintenance`, or `off`) | `utility` |
-| `AGENT_BUILD_IO_POLICY` | macOS `taskpolicy -d` disk I/O policy (`utility`, `throttle`, etc., or `off`) | `throttle` (`--light`), `utility` (other) |
+| `AGENT_BUILD_QOS` | macOS `taskpolicy -c` QoS clamp (`utility`, `background`, `maintenance`, or `off`; sets `-d throttle` for `--light` or non-`utility`) | `utility` |
 | `AGENT_BUILD_STRICT_AFTER` | Seconds a multi-slot waiter leaves its unblocked slots open to later jobs | 120 |
 | `AGENT_BUILD_PASS_MAX` | Longest limit, in minutes, of a job that may run ahead on a reserved slot; 0 turns that off | 15 |
 | `AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT` | Highest live GPU device utilization that permits a burst when shared holders have declared the entire GPU budget | 85 |
@@ -349,8 +348,9 @@ to supply GPU telemetry on any platform. An empty value simulates unavailable te
 ### Can anything get stuck?
 
 ```sh
-./check_queue.py              # every reachable state of six small queues
-./check_queue.py --self-test  # deliberately broken rules; each must be caught
+./check_queue.py              # every reachable state of seven small queues + resource-gate invariants
+./check_queue.py --self-test  # nine deliberately broken rules; each must be caught
+./check_queue.py --fuzz 1000  # randomized state-machine fuzzer (priorities, bumps, preempts, load, pressure)
 python3 -m unittest -v test_controls.py  # real wrappers, scheduling, GPU telemetry and timing
 ```
 

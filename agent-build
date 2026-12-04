@@ -67,7 +67,6 @@ GPU_IDLE_PCT = 15.0
 GIB = 2 ** 30
 TASKPOLICY = "/usr/sbin/taskpolicy"
 QOS_POLICIES = {"utility", "background", "maintenance"}
-IO_POLICIES = {"important", "standard", "utility", "throttle", "passive"}
 MEM_PRESSURE_NAMES = {1: "normal", 2: "warning", 4: "critical"}
 
 OWN_VAR = "AGENT_BUILD_HELD"  # "PID:slot,slot;PID:slot": slots held up the process tree
@@ -410,17 +409,14 @@ def memory():
     """(available bytes, total bytes), or None where it cannot be read."""
     try:
         if sys.platform == "darwin":
-            total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+            total = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
             if total <= 0:
                 return None
             out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
             page = int(out.split("page size of")[1].split()[0])
-            stats = {}
-            for line in out.splitlines():
-                key, _, val = line.partition(":")
-                val = val.strip().rstrip(".")
-                if val.isdigit():
-                    stats[key] = int(val)
+            stats = {k: int(v) for line in out.splitlines()
+                     for k, _, raw in [line.partition(":")]
+                     if (v := raw.strip().rstrip(".")).isdigit()}
             free = stats.get("Pages free", 0) + stats.get("Pages purgeable", 0)
             # On macOS, "Pages inactive" includes dirty anonymous pages that must be compressed
             # or swapped before reuse. Count only half of evictable file-backed cache (matching
@@ -442,17 +438,24 @@ def memory():
         return None
 
 
+def _env_num(name, cast, default=None):
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        v = cast(raw)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
 def memory_pressure():
     """macOS kernel VM memory pressure level (1=normal, 2=warning, 4=critical), or None."""
-    override = os.environ.get("AGENT_BUILD_TEST_MEM_PRESSURE")
-    if override is not None:
-        override = override.strip()
-        if not override:
-            return None
-        try:
-            return int(override)
-        except ValueError:
-            return None
+    if "AGENT_BUILD_TEST_MEM_PRESSURE" in os.environ:
+        return _env_num("AGENT_BUILD_TEST_MEM_PRESSURE", int)
     if sys.platform != "darwin":
         return None
     try:
@@ -465,12 +468,9 @@ def memory_pressure():
 
 def max_mem_pressure():
     """Highest allowed macOS memory pressure level (1=normal, 2=warning, 0=off)."""
-    raw = os.environ.get("AGENT_BUILD_MAX_MEM_PRESSURE")
-    if raw is not None:
-        try:
-            return int(raw)
-        except ValueError:
-            return 1
+    if "AGENT_BUILD_MAX_MEM_PRESSURE" in os.environ:
+        v = _env_num("AGENT_BUILD_MAX_MEM_PRESSURE", int)
+        return 1 if v is None else v
     # Disabling the memory floor (AGENT_BUILD_MIN_FREE_PCT=0) also disables pressure gating
     # unless AGENT_BUILD_MAX_MEM_PRESSURE was explicitly set.
     return 0 if floor_pct() <= 0 else 1
@@ -478,15 +478,8 @@ def max_mem_pressure():
 
 def host_load_1m():
     """1-minute host load average, or None when unavailable."""
-    override = os.environ.get("AGENT_BUILD_TEST_LOAD")
-    if override is not None:
-        override = override.strip()
-        if not override:
-            return None
-        try:
-            return float(override)
-        except ValueError:
-            return None
+    if "AGENT_BUILD_TEST_LOAD" in os.environ:
+        return _env_num("AGENT_BUILD_TEST_LOAD", float)
     try:
         return os.getloadavg()[0]
     except (OSError, AttributeError):
@@ -495,13 +488,8 @@ def host_load_1m():
 
 def max_load():
     """1-minute load average cap for non-burst heavy/sim admission (<=0 disables)."""
-    raw = os.environ.get("AGENT_BUILD_MAX_LOAD")
-    if raw is not None:
-        try:
-            v = float(raw)
-            return v if math.isfinite(v) else 0.0
-        except ValueError:
-            return 0.0
+    if "AGENT_BUILD_MAX_LOAD" in os.environ:
+        return _env_num("AGENT_BUILD_MAX_LOAD", float) or 0.0
     return 3.0 * (os.cpu_count() or 1)
 
 
@@ -510,19 +498,13 @@ def launch_prefix(small, mode):
     if sys.platform != "darwin" or not os.path.exists(TASKPOLICY):
         return []
     raw_qos = os.environ.get("AGENT_BUILD_QOS")
-    raw_io = os.environ.get("AGENT_BUILD_IO_POLICY")
-    if mode == ZERO_CONTENTION and raw_qos is None and raw_io is None:
+    if mode == ZERO_CONTENTION and raw_qos is None:
         return []
     qos = ("utility" if raw_qos is None else raw_qos).strip().lower()
-    io_pol = (("throttle" if small else "utility") if raw_io is None else raw_io).strip().lower()
-    if qos in ("off", "none", "default", "0") and raw_io is None:
+    if qos not in QOS_POLICIES:
         return []
-    args = []
-    if qos in QOS_POLICIES:
-        args += ["-c", qos]
-    if io_pol in IO_POLICIES:
-        args += ["-d", io_pol]
-    return [TASKPOLICY, *args, "--"] if args else []
+    io_pol = "throttle" if small or qos != "utility" else "utility"
+    return [TASKPOLICY, "-c", qos, "-d", io_pol, "--"]
 
 
 def resolve_cmd(cmd, env):
@@ -611,12 +593,52 @@ def memory_block(job, mem, recent_gb, running_gpu, pressure=None):
         return ("memory_pressure", (pressure, cap))
     if not mem:
         return ("memory_unknown", None) if job.get("mode") == BURST else None
-    floor, share_floor = job["memory_floors"]
+    floor, share_floor = job.get("memory_floors", (floor_pct(), gpu_share_floor_pct()))
     min_pct = share_floor if running_gpu else floor
     left = mem[0] - (recent_gb + (job.get("mem_gb") or 0)) * GIB
     if left < min_pct / 100 * mem[1]:
         return ("memory", (100.0 * mem[0] / mem[1], min_pct))
     return None
+
+
+def cpu_admission_block(job, others, running, now):
+    """Cooperative CPU budget admission policy (pure, checked by check_queue.py)."""
+    eff_cpu_pct = job_cpu_pct(job)
+    if eff_cpu_pct <= 0:
+        return None
+    for j in others:
+        if (j["state"] == "waiting" and queue_key(j, now) < queue_key(job, now)
+                and j.get("blocked_on") == "cpu"
+                and (reserved(j, now) or j.get("priority", 0) > job.get("priority", 0))):
+            return ("queue", j)
+    used_cpu = sum(job_cpu_pct(j) for j in running)
+    max_cpu = cpu_max_util()
+    if used_cpu > 0 and used_cpu + eff_cpu_pct > max_cpu + 1e-6:
+        return ("cpu", (used_cpu, max_cpu))
+    return None
+
+
+def load_admission_block(job, load1):
+    """1-minute host load cap for non-burst heavy/sim jobs (pure, checked by check_queue.py)."""
+    if job.get("mode") in (BURST, ZERO_CONTENTION):
+        return None
+    if HEAVY not in job.get("slots", ()) and SIM not in job.get("slots", ()):
+        return None
+    cap_load = max_load()
+    if cap_load > 0 and load1 is not None and load1 > cap_load:
+        return ("load", (load1, cap_load))
+    return None
+
+
+def blocked_on_for(block):
+    """Map an admission blocker tuple to the published job['blocked_on'] value."""
+    kind, what = block
+    if kind == "slot":
+        return what
+    # Keep "load" distinct from "cpu" so a load-stalled heavy/sim waiter never blocks
+    # --light or --gpu-burst via cpu_admission_block's cross-slot CPU reservation.
+    return {"cpu": "cpu", "load": "load", "gpu_hw": GPU,
+            "memory": "memory", "memory_pressure": "memory"}.get(kind)
 
 
 def gpu_max_util():
@@ -789,7 +811,7 @@ def queue_block(job, others, now):
             on = j.get("blocked_on")
             if j.get("mode") == ZERO_CONTENTION:
                 return j, {}
-            if job.get("mode") == BURST and on == "memory":
+            if job.get("mode") == BURST and on in ("memory", "load"):
                 continue
             if job.get("mode") == BURST and j.get("mode") is None and overlap == {GPU}:
                 bound = bound_for_burst(job, j, others, now)
@@ -798,7 +820,7 @@ def queue_block(job, others, now):
                     continue
             if on in job["slots"]:
                 return j, {}
-            if on in (None, "memory") or reserved(j, now):
+            if on in (None, "memory", "load") or reserved(j, now):
                 bound = bound_for_pass(job, j, others, now)
                 if bound is None:
                     return j, {}
@@ -906,18 +928,30 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         running_gpu = [j for j in running if GPU in j["slots"]]
         recent_gb = sum(max(0, j.get("mem_gb") or 0) for j in running
                         if now - j["since"] < (120 if GPU in j.get("slots", ()) else 60))
-        pressure = memory_pressure() if max_mem_pressure() > 0 else None
-        memory_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "memory"] if mode == BURST else []
-        mem = memory() if memory_waiters else None
-        if mem:
-            # A waiter's last poll can predate memory recovery. Restore its reservation
-            # for this decision as soon as the same snapshot clears its memory gate.
-            recovered = {j["pid"] for j in memory_waiters if memory_block(j, mem, recent_gb, running_gpu, pressure) is None}
-            others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
+        cap_p = max_mem_pressure()
+        pressure = memory_pressure() if cap_p > 0 else None
+        load1 = host_load_1m() if max_load() > 0 else None
+        mem, mem_read = None, False
+        if mode == BURST:
+            memory_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "memory"]
+            if memory_waiters and not (cap_p > 0 and pressure is not None and pressure > cap_p):
+                mem, mem_read = memory(), True
+                if mem:
+                    # A waiter's last poll can predate memory recovery. Restore its reservation
+                    # for this decision as soon as the same snapshot clears its memory gate.
+                    recovered = {j["pid"] for j in memory_waiters
+                                 if memory_block(j, mem, recent_gb, running_gpu, pressure) is None}
+                    others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
+            load_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "load"]
+            if load_waiters:
+                recovered_load = {j["pid"] for j in load_waiters if load_admission_block(j, load1) is None}
+                others = [dict(j, blocked_on=None) if j["pid"] in recovered_load else j for j in others]
         waiter, ahead_of = queue_block(job, others, now)
         if waiter is not None:
             return ("queue", waiter)
-        block = memory_block(job, mem if memory_waiters else memory(), recent_gb, running_gpu, pressure)
+        if cap_p > 0 and pressure is not None and pressure > cap_p:
+            return ("memory_pressure", (pressure, cap_p))
+        block = memory_block(job, mem if mem_read else memory(), recent_gb, running_gpu, pressure)
         if block is not None:
             return block
         taken = []
@@ -933,33 +967,13 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 for t in taken:
                     locks[t].release()
                 return block
-        # Cooperative CPU budget check (checked after slot availability so slot-blocked jobs
-        # accurately report blocked_on=<slot> and enable pass-ahead on their free slots).
-        if eff_cpu_pct > 0:
-            cpu_block = None
-            for j in others:
-                if (j["state"] == "waiting" and queue_key(j, now) < queue_key(job, now)
-                        and j.get("blocked_on") == "cpu"
-                        and (reserved(j, now) or j.get("priority", 0) > job["priority"])):
-                    cpu_block = ("queue", j)
-                    break
-            if cpu_block is None:
-                used_cpu = sum(job_cpu_pct(j) for j in running)
-                max_cpu = cpu_max_util()
-                if used_cpu > 0 and used_cpu + eff_cpu_pct > max_cpu + 1e-6:
-                    cpu_block = ("cpu", (used_cpu, max_cpu))
-            if cpu_block is not None:
-                for t in taken:
-                    locks[t].release()
-                return cpu_block
-        if mode not in (BURST, ZERO_CONTENTION) and (HEAVY in need or SIM in need):
-            cap_load = max_load()
-            if cap_load > 0:
-                load1 = host_load_1m()
-                if load1 is not None and load1 > cap_load:
-                    for t in taken:
-                        locks[t].release()
-                    return ("load", (load1, cap_load))
+        # Cooperative CPU budget and host-load checks run after slot availability so slot-blocked
+        # jobs accurately publish blocked_on=<slot> and enable pass-ahead on their free slots.
+        post_block = cpu_admission_block(job, others, running, now) or load_admission_block(job, load1)
+        if post_block is not None:
+            for t in taken:
+                locks[t].release()
+            return post_block
         if ahead_of:
             job["ahead_of"] = sorted(ahead_of)
         record_held_since(now)
@@ -1004,9 +1018,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 block = try_all(live.values(), started, passed)
                 if block is None:
                     break
-                on = {"cpu": "cpu", "load": "cpu", "gpu_hw": GPU, "memory": "memory", "memory_pressure": "memory"}.get(block[0])
-                if block[0] == "slot":
-                    on = block[1]
+                on = blocked_on_for(block)
                 if job.get("blocked_on") != on:
                     job["blocked_on"] = on
                     write_atomic(job_path, json.dumps(job))
