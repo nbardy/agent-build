@@ -1013,6 +1013,14 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         tty = sys.stdin.isatty() and os.tcgetpgrp(0) == os.getpgrp()
     except OSError:
         tty = False
+    try:
+        bg_nice = max(0, min(19, int(os.environ.get("AGENT_BUILD_NICE", "5"))))
+    except ValueError:
+        bg_nice = 5
+    # Managed builds/tests/renders yield CPU scheduling priority to desktop UI
+    # (WindowServer/Chrome/iTerm at nice 0), while heavy/sim/gpu (default nice 5)
+    # still outrank light (nice 10). Set AGENT_BUILD_NICE=0 to disable.
+    target_nice = 10 if small else bg_nice
 
     def in_child():
         # Own process group, so a stop reaches the whole job tree and nothing else.
@@ -1021,8 +1029,13 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
             signal.signal(signal.SIGTTOU, signal.SIG_IGN)
             os.tcsetpgrp(0, os.getpgrp())
             signal.signal(signal.SIGTTOU, signal.SIG_DFL)
-        if small:
-            os.nice(10)
+        if target_nice > 0:
+            try:
+                cur = os.nice(0)
+                if target_nice > cur:
+                    os.nice(target_nice - cur)
+            except OSError:
+                pass
 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, on_signal)

@@ -430,6 +430,19 @@ signal.pause()
                      ("--bump", "1", "urgent"), ("--demote", "0"), ("--demote", "1", "high")]:
             self.ctl(*args, code=2)
 
+    def test_background_niceness(self):
+        probe = "import os; print(os.getpriority(os.PRIO_PROCESS, 0))"
+        cur = os.getpriority(os.PRIO_PROCESS, 0)
+        heavy = self.ctl(sys.executable, "-c", probe)
+        self.assertGreaterEqual(int(heavy.strip()), max(cur, 5))
+        light = self.ctl("--light", sys.executable, "-c", probe)
+        self.assertGreaterEqual(int(light.strip()), max(cur, 10))
+        env = dict(self.env, AGENT_BUILD_NICE="0")
+        un_niced = subprocess.run([str(AB), sys.executable, "-c", probe], env=env, cwd=self.d,
+                                  capture_output=True, text=True, timeout=15)
+        self.assertEqual(un_niced.returncode, 0, un_niced.stderr)
+        self.assertEqual(int(un_niced.stdout.strip()), cur)
+
 
 if __name__ == "__main__":
     unittest.main()
