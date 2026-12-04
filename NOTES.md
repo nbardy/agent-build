@@ -7,6 +7,31 @@ the next change can be judged against the same evidence.
 The machine: one 24 GB Apple-silicon laptop, one user, 5 to 20 coding agents at a time across
 several projects (Rust builds and test suites, GPU renders and training, long CPU simulations).
 
+## 4 Dec 2026: hidden unified-memory pressure, equal QoS, and Chrome falling back to software rendering
+
+**Seen.** On a 10-core / 24 GB Apple Silicon Mac running 2× shared MLX trainers (`50% + 50% gpu`),
+a `gpu-burst` render (`50%`, pushing declared GPU to `150%/100%`), `heavy` + `light` builds, and
+25–40 coding agent processes:
+
+- Load average climbed from `31.7` to `66.7`; `vm.swapusage` reached `5.4–11.3 GiB`; `Pages occupied by compressor` reached `7.8 GiB`.
+- `agent-build --status` still printed `memory 21–28% available (jobs start above 10%)` while `sysctl -n kern.memorystatus_vm_pressure_level` was `2` (warning).
+- Chrome's GPU process crashed three times (`--gpu-recent-crash-count=3`) and fell back permanently to `--disable-gpu-compositing`, burning ~250% CPU until manually restarted.
+
+**Cause.** Four compounding gaps:
+
+1. `memory()` on macOS summed `Pages free + Pages inactive + Pages speculative + Pages purgeable`. On macOS, `Pages inactive` includes dirty anonymous pages that must be compressed or swapped before reuse, overstating available RAM by 2× under pressure while ignoring `kern.memorystatus_vm_pressure_level`.
+2. Non-light managed jobs ran at `nice 0` and default macOS QoS/I/O tier — the exact same scheduling class as `WindowServer`, Chrome, and terminal UI — so compiler threads and NVMe writes starved desktop compositing and swap page-ins.
+3. `AGENT_BUILD_CPU_CORES` was exported but not wired into common thread-pool environment variables (`RAYON_NUM_THREADS`, `OMP_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `GOMAXPROCS`, `PYTHON_CPU_COUNT`, `UV_THREADPOOL_SIZE`).
+4. No 1-minute load-average admission gate existed to absorb unmanaged background load during overload spikes.
+
+**Change.** See [RESOURCE_INTERACTIONS_2026-12-04.md](RESOURCE_INTERACTIONS_2026-12-04.md) for the full cross-resource breakdown and 3-model design review:
+
+- Fixed macOS `memory()` to count `Pages free + Pages purgeable + min(Pages inactive + Pages speculative, File-backed pages) // 2` (matching Linux `MemAvailable` semantics) and added a `kern.memorystatus_vm_pressure_level` gate (`AGENT_BUILD_MAX_MEM_PRESSURE`, default `1` = normal) that applies to all classes including `--gpu-burst`.
+- Wrapped macOS managed commands with `taskpolicy -c utility -d utility` (`-d throttle` for `--light`) plus `nice 5` (`nice 10` for `--light`), leaving `--zero-contention` un-demoted for clean timing. Avoided `-b`/`-c background` on heavy/GPU jobs so P-core throughput stays full when the UI is idle.
+- Defaulted thread-pool caps (`RAYON_NUM_THREADS`, `OMP_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `GOMAXPROCS`, `PYTHON_CPU_COUNT`, `UV_THREADPOOL_SIZE`, `CARGO_BUILD_JOBS`) from `AGENT_BUILD_CPU_CORES` when not already set by the caller.
+- Added a 1-minute host load-average admission cap (`AGENT_BUILD_MAX_LOAD`, default `3.0 × cores`) for non-burst `heavy`/`sim` jobs, leaving `--gpu-burst` and `--light` able to slip through when memory pressure is normal.
+- Extended the `--mem` warmup reservation window from 60s to 120s for GPU jobs.
+
 ## 25 Nov 2026: running ahead seen live, and a free slot it did not rescue
 
 **Seen.** The first job to run ahead in real use, a light static check declared at 8 minutes:

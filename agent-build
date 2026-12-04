@@ -44,6 +44,7 @@ import json
 import math
 import os
 import plistlib
+import shutil
 import signal
 import subprocess
 import sys
@@ -64,6 +65,10 @@ SLEPT_S = 5.0  # wall time ahead of awake time by more than this means the machi
 BURST, ZERO_CONTENTION = "gpu-burst", "zero-contention"
 GPU_IDLE_PCT = 15.0
 GIB = 2 ** 30
+TASKPOLICY = "/usr/sbin/taskpolicy"
+QOS_POLICIES = {"utility", "background", "maintenance"}
+IO_POLICIES = {"important", "standard", "utility", "throttle", "passive"}
+MEM_PRESSURE_NAMES = {1: "normal", 2: "warning", 4: "critical"}
 
 OWN_VAR = "AGENT_BUILD_HELD"  # "PID:slot,slot;PID:slot": slots held up the process tree
 COMPAT_VAR = os.environ.get("AGENT_BUILD_ENV")  # a foreign gate's "PID:slot" variable, if any
@@ -406,13 +411,26 @@ def memory():
     try:
         if sys.platform == "darwin":
             total = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+            if total <= 0:
+                return None
             out = subprocess.run(["vm_stat"], capture_output=True, text=True).stdout
             page = int(out.split("page size of")[1].split()[0])
-            pages = 0
+            stats = {}
             for line in out.splitlines():
                 key, _, val = line.partition(":")
-                if key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
-                    pages += int(val.strip().rstrip("."))
+                val = val.strip().rstrip(".")
+                if val.isdigit():
+                    stats[key] = int(val)
+            free = stats.get("Pages free", 0) + stats.get("Pages purgeable", 0)
+            # On macOS, "Pages inactive" includes dirty anonymous pages that must be compressed
+            # or swapped before reuse. Count only half of evictable file-backed cache (matching
+            # Linux MemAvailable semantics) so dirty anonymous heap is never treated as free RAM.
+            if "File-backed pages" in stats:
+                evictable_file = min(stats.get("Pages inactive", 0) + stats.get("Pages speculative", 0),
+                                     stats["File-backed pages"])
+                pages = free + evictable_file // 2
+            else:
+                pages = free + stats.get("Pages speculative", 0)
             return pages * page, total
         fields = {}
         with open("/proc/meminfo") as f:
@@ -422,6 +440,104 @@ def memory():
         return fields["MemAvailable"], fields["MemTotal"]
     except (OSError, ValueError, KeyError, IndexError):
         return None
+
+
+def memory_pressure():
+    """macOS kernel VM memory pressure level (1=normal, 2=warning, 4=critical), or None."""
+    override = os.environ.get("AGENT_BUILD_TEST_MEM_PRESSURE")
+    if override is not None:
+        override = override.strip()
+        if not override:
+            return None
+        try:
+            return int(override)
+        except ValueError:
+            return None
+    if sys.platform != "darwin":
+        return None
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"],
+                             capture_output=True, text=True, check=True).stdout.strip()
+        return int(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def max_mem_pressure():
+    """Highest allowed macOS memory pressure level (1=normal, 2=warning, 0=off)."""
+    raw = os.environ.get("AGENT_BUILD_MAX_MEM_PRESSURE")
+    if raw is not None:
+        try:
+            return int(raw)
+        except ValueError:
+            return 1
+    # Disabling the memory floor (AGENT_BUILD_MIN_FREE_PCT=0) also disables pressure gating
+    # unless AGENT_BUILD_MAX_MEM_PRESSURE was explicitly set.
+    return 0 if floor_pct() <= 0 else 1
+
+
+def host_load_1m():
+    """1-minute host load average, or None when unavailable."""
+    override = os.environ.get("AGENT_BUILD_TEST_LOAD")
+    if override is not None:
+        override = override.strip()
+        if not override:
+            return None
+        try:
+            return float(override)
+        except ValueError:
+            return None
+    try:
+        return os.getloadavg()[0]
+    except (OSError, AttributeError):
+        return None
+
+
+def max_load():
+    """1-minute load average cap for non-burst heavy/sim admission (<=0 disables)."""
+    raw = os.environ.get("AGENT_BUILD_MAX_LOAD")
+    if raw is not None:
+        try:
+            v = float(raw)
+            return v if math.isfinite(v) else 0.0
+        except ValueError:
+            return 0.0
+    return 3.0 * (os.cpu_count() or 1)
+
+
+def launch_prefix(small, mode):
+    """Return macOS taskpolicy launch prefix, or [] when unavailable or disabled."""
+    if sys.platform != "darwin" or not os.path.exists(TASKPOLICY):
+        return []
+    raw_qos = os.environ.get("AGENT_BUILD_QOS")
+    raw_io = os.environ.get("AGENT_BUILD_IO_POLICY")
+    if mode == ZERO_CONTENTION and raw_qos is None and raw_io is None:
+        return []
+    qos = ("utility" if raw_qos is None else raw_qos).strip().lower()
+    io_pol = (("throttle" if small else "utility") if raw_io is None else raw_io).strip().lower()
+    if qos in ("off", "none", "default", "0") and raw_io is None:
+        return []
+    args = []
+    if qos in QOS_POLICIES:
+        args += ["-c", qos]
+    if io_pol in IO_POLICIES:
+        args += ["-d", io_pol]
+    return [TASKPOLICY, *args, "--"] if args else []
+
+
+def resolve_cmd(cmd, env):
+    """Check cmd[0] before wrapping with taskpolicy so missing executables still exit 127."""
+    prog = cmd[0]
+    if os.path.sep in prog:
+        if not os.path.exists(prog):
+            return None, "No such file or directory"
+        if os.path.isdir(prog) or not os.access(prog, os.X_OK):
+            return None, "Permission denied"
+        return prog, None
+    found = shutil.which(prog, path=env.get("PATH"))
+    if found is None:
+        return None, "No such file or directory"
+    return found, None
 
 
 def gpu_hw_stats():
@@ -489,7 +605,10 @@ def gpu_share_floor_pct():
     return float(os.environ.get("AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT", str(max(20.0, floor_pct()))))
 
 
-def memory_block(job, mem, recent_gb, running_gpu):
+def memory_block(job, mem, recent_gb, running_gpu, pressure=None):
+    cap = max_mem_pressure()
+    if cap > 0 and pressure is not None and pressure > cap:
+        return ("memory_pressure", (pressure, cap))
     if not mem:
         return ("memory_unknown", None) if job.get("mode") == BURST else None
     floor, share_floor = job["memory_floors"]
@@ -785,18 +904,20 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         """Called under budget.guard. Take every slot or none; return what is in the way."""
         running = [j for j in others if j["state"] == "running"]
         running_gpu = [j for j in running if GPU in j["slots"]]
-        recent_gb = sum(max(0, j.get("mem_gb") or 0) for j in running if now - j["since"] < 60)
+        recent_gb = sum(max(0, j.get("mem_gb") or 0) for j in running
+                        if now - j["since"] < (120 if GPU in j.get("slots", ()) else 60))
+        pressure = memory_pressure() if max_mem_pressure() > 0 else None
         memory_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "memory"] if mode == BURST else []
         mem = memory() if memory_waiters else None
         if mem:
             # A waiter's last poll can predate memory recovery. Restore its reservation
             # for this decision as soon as the same snapshot clears its memory gate.
-            recovered = {j["pid"] for j in memory_waiters if memory_block(j, mem, recent_gb, running_gpu) is None}
+            recovered = {j["pid"] for j in memory_waiters if memory_block(j, mem, recent_gb, running_gpu, pressure) is None}
             others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
         waiter, ahead_of = queue_block(job, others, now)
         if waiter is not None:
             return ("queue", waiter)
-        block = memory_block(job, mem if memory_waiters else memory(), recent_gb, running_gpu)
+        block = memory_block(job, mem if memory_waiters else memory(), recent_gb, running_gpu, pressure)
         if block is not None:
             return block
         taken = []
@@ -831,6 +952,14 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 for t in taken:
                     locks[t].release()
                 return cpu_block
+        if mode not in (BURST, ZERO_CONTENTION) and (HEAVY in need or SIM in need):
+            cap_load = max_load()
+            if cap_load > 0:
+                load1 = host_load_1m()
+                if load1 is not None and load1 > cap_load:
+                    for t in taken:
+                        locks[t].release()
+                    return ("load", (load1, cap_load))
         if ahead_of:
             job["ahead_of"] = sorted(ahead_of)
         record_held_since(now)
@@ -843,8 +972,12 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
             return "pid %d, which is ahead in the queue for %s (%s)" % (what["pid"], names(what["slots"]), what["label"])
         if kind == "cpu":
             return "cpu budget: %.0f%% used + %.0f%% requested exceeds %.0f%% max" % (what[0], eff_cpu_pct, what[1])
+        if kind == "load":
+            return "host load: 1m load %.1f exceeds %.1f limit (AGENT_BUILD_MAX_LOAD)" % (what[0], what[1])
         if kind == "memory":
             return "memory: %.0f%% available, floor %.0f%% after memory reservations" % (what[0], what[1])
+        if kind == "memory_pressure":
+            return "memory pressure: %s (level %d > %d max)" % (MEM_PRESSURE_NAMES.get(what[0], str(what[0])), what[0], what[1])
         if kind == "memory_unknown":
             return "memory: available memory could not be read"
         if kind == "gpu_hw":
@@ -871,7 +1004,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 block = try_all(live.values(), started, passed)
                 if block is None:
                     break
-                on = {"cpu": "cpu", "gpu_hw": GPU, "memory": "memory"}.get(block[0])
+                on = {"cpu": "cpu", "load": "cpu", "gpu_hw": GPU, "memory": "memory", "memory_pressure": "memory"}.get(block[0])
                 if block[0] == "slot":
                     on = block[1]
                 if job.get("blocked_on") != on:
@@ -960,8 +1093,17 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
 
     def run_child(started, started_awake, overlaps):
         started_wall = time.time()
+        prefix = launch_prefix(small, mode)
+        if prefix:
+            resolved, err = resolve_cmd(cmd, env)
+            if resolved is None:
+                sys.stderr.write("agent-build: cannot run %s: %s\n" % (cmd[0], err))
+                return 127
+            spawn_cmd = prefix + cmd
+        else:
+            spawn_cmd = cmd
         try:
-            child = subprocess.Popen(cmd, env=env, preexec_fn=in_child)
+            child = subprocess.Popen(spawn_cmd, env=env, preexec_fn=in_child)
         except OSError as e:
             sys.stderr.write("agent-build: cannot run %s: %s\n" % (cmd[0], e.strerror))
             return 127
@@ -1000,27 +1142,37 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
     env["AGENT_BUILD_CPU_PCT"] = "%g" % eff_cpu_pct
     env["AGENT_BUILD_GPU_PCT"] = "%g" % eff_gpu_pct
     ncpu = os.cpu_count() or 1
-    env["AGENT_BUILD_CPU_CORES"] = str(max(1, int(round(ncpu * eff_cpu_pct / 100.0))))
+    cores = max(1, int(round(ncpu * eff_cpu_pct / 100.0)))
+    cores_s = str(cores)
+    env["AGENT_BUILD_CPU_CORES"] = cores_s
+    # Enforce cooperative CPU budget in common thread pools unless the caller explicitly pinned them.
+    for var in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "GOMAXPROCS", "PYTHON_CPU_COUNT"):
+        env.setdefault(var, cores_s)
+    env.setdefault("UV_THREADPOOL_SIZE", str(max(2, min(cores, 4))))
     if COMPAT_VAR and (HEAVY in need or LIGHT in need):
         env[COMPAT_VAR] = "%d:%s" % (me, HEAVY if HEAVY in need else LIGHT)
     if GPU_VAR and GPU in need:
         env[GPU_VAR] = str(me)
     small = LIGHT in need and HEAVY not in need and HEAVY not in above
-    if small:
-        env.setdefault("CARGO_BUILD_JOBS", "4")
+    env.setdefault("CARGO_BUILD_JOBS", str(min(4, max(1, cores))) if small else cores_s)
     # Hand the terminal to the command only when this wrapper owns it (an interactive foreground run).
     try:
         tty = sys.stdin.isatty() and os.tcgetpgrp(0) == os.getpgrp()
     except OSError:
         tty = False
-    try:
-        bg_nice = max(0, min(19, int(os.environ.get("AGENT_BUILD_NICE", "5"))))
-    except ValueError:
-        bg_nice = 5
-    # Managed builds/tests/renders yield CPU scheduling priority to desktop UI
-    # (WindowServer/Chrome/iTerm at nice 0), while heavy/sim/gpu (default nice 5)
-    # still outrank light (nice 10). Set AGENT_BUILD_NICE=0 to disable.
-    target_nice = 10 if small else bg_nice
+    raw_nice = os.environ.get("AGENT_BUILD_NICE")
+    if mode == ZERO_CONTENTION and raw_nice is None:
+        target_nice = 0
+    else:
+        try:
+            bg_nice = max(0, min(19, int("5" if raw_nice is None else raw_nice)))
+        except ValueError:
+            bg_nice = 5
+        # Managed builds/tests/renders yield CPU scheduling priority to desktop UI
+        # (WindowServer/Chrome/iTerm at nice 0), while heavy/sim/gpu (default nice 5)
+        # still outrank light (nice 10). Set AGENT_BUILD_NICE=0 to disable.
+        target_nice = 10 if small else bg_nice
 
     def in_child():
         # Own process group, so a stop reaches the whole job tree and nothing else.
@@ -1147,8 +1299,15 @@ def status():
               % (reading_pct(hw["device_pct"]), reading_pct(hw["renderer_pct"]),
                  "%.1f GiB" % (in_use / GIB) if in_use is not None else "unavailable"))
     mem = memory()
+    pressure = memory_pressure()
     if mem:
-        print("memory %.0f%% available (jobs start above %.0f%%)" % (100.0 * mem[0] / mem[1], floor_pct()))
+        p_note = ", pressure %s" % MEM_PRESSURE_NAMES.get(pressure, str(pressure)) if pressure is not None else ""
+        print("memory %.0f%% available%s (jobs start above %.0f%%)" % (100.0 * mem[0] / mem[1], p_note, floor_pct()))
+    load1 = host_load_1m()
+    if load1 is not None:
+        cap_load = max_load()
+        cap_note = " (heavy/sim start below %.1f)" % cap_load if cap_load > 0 else ""
+        print("host load %.1f (1m)%s" % (load1, cap_note))
     return 0
 
 

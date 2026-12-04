@@ -66,7 +66,8 @@ class Controls(unittest.TestCase):
         self.d = Path(tmp.name)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BUILD")}
         self.env.update(AGENT_BUILD_DIR=tmp.name, AGENT_BUILD_MIN_FREE_PCT="0",
-                        AGENT_BUILD_TEST_GPU_HW="device=2,renderer=1,tiler=1,in_use_gb=3.2")
+                        AGENT_BUILD_TEST_GPU_HW="device=2,renderer=1,tiler=1,in_use_gb=3.2",
+                        AGENT_BUILD_TEST_MEM_PRESSURE="1", AGENT_BUILD_TEST_LOAD="0")
         self.command = [sys.executable, AB]
         self.children = []
         self.addCleanup(self.stop_children)
@@ -442,6 +443,91 @@ signal.pause()
                                   capture_output=True, text=True, timeout=15)
         self.assertEqual(un_niced.returncode, 0, un_niced.stderr)
         self.assertEqual(int(un_niced.stdout.strip()), cur)
+        bench = self.ctl("--zero-contention", sys.executable, "-c", probe)
+        self.assertEqual(int(bench.splitlines()[0].strip()), cur)
+
+    def test_macos_memory_excludes_dirty_inactive_pages(self):
+        vm_out = (
+            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
+            "Pages free:                              100000.\n"
+            "Pages active:                            300000.\n"
+            "Pages inactive:                          400000.\n"
+            "Pages speculative:                         4000.\n"
+            "Pages purgeable:                           1000.\n"
+            "File-backed pages:                       100000.\n"
+            "Anonymous pages:                         604000.\n"
+        )
+        total = 24 * ab.GIB
+        calls = [
+            subprocess.CompletedProcess([], 0, stdout=str(total) + "\n"),
+            subprocess.CompletedProcess([], 0, stdout=vm_out),
+        ]
+        with patch.object(ab.sys, "platform", "darwin"), patch.object(ab.subprocess, "run", side_effect=calls):
+            avail, tot = ab.memory()
+        self.assertEqual(tot, total)
+        # free (100000) + purgeable (1000) + min(404000, 100000) // 2 = 151000 pages (not 505000).
+        self.assertEqual(avail, 151000 * 16384)
+
+    def test_memory_pressure_blocks_all_classes_including_burst(self):
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
+        self.env["AGENT_BUILD_TEST_MEM_PRESSURE"] = "2"
+        self.assertIn("memory pressure: warning (level 2 > 1 max)",
+                      self.ctl("--max-wait", "0", "true", code=69))
+        self.assertIn("memory pressure: warning (level 2 > 1 max)",
+                      self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+        self.assertIn("pressure warning", self.ctl("--status"))
+        self.env["AGENT_BUILD_MAX_MEM_PRESSURE"] = "2"
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.env["AGENT_BUILD_TEST_MEM_PRESSURE"] = "4"
+        self.assertIn("memory pressure: critical (level 4 > 2 max)",
+                      self.ctl("--gpu-burst", "--max-wait", "0", "true", code=69))
+
+    def test_host_load_gate_blocks_heavy_sim_not_burst_or_light(self):
+        self.env["AGENT_BUILD_MAX_LOAD"] = "20"
+        self.env["AGENT_BUILD_TEST_LOAD"] = "25.5"
+        self.assertIn("host load: 1m load 25.5 exceeds 20.0 limit",
+                      self.ctl("--max-wait", "0", "true", code=69))
+        self.assertIn("host load: 1m load 25.5 exceeds 20.0 limit",
+                      self.ctl("--sim", "--max-wait", "0", "true", code=69))
+        self.ctl("--light", "--max-wait", "0", "true")
+        self.ctl("--gpu-burst", "--max-wait", "0", "true")
+        self.assertIn("host load 25.5 (1m) (heavy/sim start below 20.0)", self.ctl("--status"))
+        self.env["AGENT_BUILD_MAX_LOAD"] = "0"
+        self.ctl("--max-wait", "0", "true")
+
+    def test_taskpolicy_launch_prefix_and_missing_command(self):
+        with patch.object(ab.sys, "platform", "darwin"), patch.object(ab.os.path, "exists", return_value=True):
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(ab.launch_prefix(False, None),
+                                 [ab.TASKPOLICY, "-c", "utility", "-d", "utility", "--"])
+                self.assertEqual(ab.launch_prefix(True, None),
+                                 [ab.TASKPOLICY, "-c", "utility", "-d", "throttle", "--"])
+                self.assertEqual(ab.launch_prefix(False, ab.ZERO_CONTENTION), [])
+            with patch.dict(os.environ, {"AGENT_BUILD_QOS": "off"}, clear=True):
+                self.assertEqual(ab.launch_prefix(False, None), [])
+        self.assertIn("cannot run", self.ctl("no-such-command-xyz-999", code=127))
+
+    def test_thread_pool_defaults_from_cpu_cores(self):
+        for var in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                    "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "GOMAXPROCS",
+                    "PYTHON_CPU_COUNT", "UV_THREADPOOL_SIZE", "CARGO_BUILD_JOBS"):
+            self.env.pop(var, None)
+        probe = ("import json, os; keys = ['AGENT_BUILD_CPU_CORES', 'RAYON_NUM_THREADS', "
+                 "'OMP_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'GOMAXPROCS', 'PYTHON_CPU_COUNT', "
+                 "'UV_THREADPOOL_SIZE', 'CARGO_BUILD_JOBS']; "
+                 "print(json.dumps({k: os.environ.get(k) for k in keys}))")
+        out = json.loads(self.ctl("--cpu-cores", "3", sys.executable, "-c", probe))
+        self.assertEqual(out["AGENT_BUILD_CPU_CORES"], "3")
+        for k in ("RAYON_NUM_THREADS", "OMP_NUM_THREADS", "VECLIB_MAXIMUM_THREADS",
+                  "GOMAXPROCS", "PYTHON_CPU_COUNT", "CARGO_BUILD_JOBS"):
+            self.assertEqual(out[k], "3", k)
+        self.assertEqual(out["UV_THREADPOOL_SIZE"], "3")
+        # Explicit caller overrides are preserved.
+        self.env["OMP_NUM_THREADS"] = "7"
+        self.env["CARGO_BUILD_JOBS"] = "2"
+        out2 = json.loads(self.ctl("--cpu-cores", "3", sys.executable, "-c", probe))
+        self.assertEqual(out2["OMP_NUM_THREADS"], "7")
+        self.assertEqual(out2["CARGO_BUILD_JOBS"], "2")
 
 
 if __name__ == "__main__":

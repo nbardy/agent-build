@@ -78,7 +78,7 @@ Classes combine. The job gets every slot it names, or waits holding none.
 | `--gpu-share` | Share the GPU (shorthand for `--gpu --gpu-util 50`). Runs alongside another shared GPU job when total declared GPU% $\le$ `AGENT_BUILD_GPU_MAX_UTIL` (default 100) and free memory $\ge$ `AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT` (default 20%). Never use for throughput/timing benchmarks. |
 | `--gpu-util PCT` | Declare honest GPU share in `1..100` (implies `--gpu`; `100` = exclusive). |
 | `--timing-json PATH` | Save the wall time, contention flag, and GPU and memory readings from a `--zero-contention` run. |
-| `--cpu PCT` | Declare honest cooperative CPU utilization budget in `0..100` (gated against `AGENT_BUILD_CPU_MAX_UTIL`, default 100). Exports `AGENT_BUILD_CPU_PCT`, `AGENT_BUILD_GPU_PCT`, `AGENT_BUILD_CPU_CORES`. |
+| `--cpu PCT` | Declare honest cooperative CPU utilization budget in `0..100` (gated against `AGENT_BUILD_CPU_MAX_UTIL`, default 100). Exports `AGENT_BUILD_CPU_PCT`, `AGENT_BUILD_GPU_PCT`, `AGENT_BUILD_CPU_CORES`, and defaults `RAYON_NUM_THREADS`, `OMP_NUM_THREADS`, `VECLIB_MAXIMUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`, `GOMAXPROCS`, `PYTHON_CPU_COUNT`, `UV_THREADPOOL_SIZE` (2..4), and `CARGO_BUILD_JOBS` from `AGENT_BUILD_CPU_CORES` unless already set. |
 | `--cpu-cores N` | Same as `--cpu`, expressed in logical cores (`100 * N / cpu_count`). |
 | `--priority high\|normal\|low` | Start in this queue tier (default `normal`). Within a tier, waiters go in sequence order. |
 | `--preemptible` | Allow this command to receive SIGTERM and restart from the beginning. Use for commands that can safely repeat or load their own checkpoint. |
@@ -244,8 +244,16 @@ chmod +x ~/.local/bin/agent-build
   certain" is literal; a slot held through another tool has no enforced limit and lends nothing.
   The passing job says whom it ran ahead of, and `--status` shows it.
 - **Memory.** Nothing starts while available memory (after the job's `--mem`, and the `--mem`
-  of jobs started in the last minute) is under the floor. Available means free plus reclaimable
-  pages on macOS and `MemAvailable` on Linux.
+  of jobs started in the last minute — two minutes for GPU jobs) is under the floor, or while
+  macOS reports elevated kernel memory pressure (`kern.memorystatus_vm_pressure_level` > 1,
+  warning/critical). Available means free + purgeable + half of evictable file-backed cache on
+  macOS (never counting dirty anonymous `inactive` pages) and `MemAvailable` on Linux.
+- **Launch priority & I/O.** Managed jobs yield to interactive desktop UI at launch: on macOS
+  they run under `taskpolicy -c utility -d utility` (`-d throttle` for `--light`) plus `nice 5`
+  (`nice 10` for `--light`), keeping full Performance-core throughput when the desktop is idle
+  without starving time-limited builds or GPU trainers. `--zero-contention` runs without QoS or
+  nice demotion for clean measurements. Non-burst `heavy`/`sim` admission also waits when the
+  host 1-minute load average exceeds `AGENT_BUILD_MAX_LOAD` (default `3.0 × CPU cores`).
 - **Limits.** The wrapper stops its own job when the hold limit passes: SIGTERM to the job's
   process group, SIGKILL ten seconds later. A cancel works the same way.
 - **Sleep.** Waits and holds count awake time. A machine that sleeps for seven hours does not
@@ -287,7 +295,12 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | `AGENT_BUILD_DIR` | Where lock and job files live | `~/Library/Caches/agent-build` (macOS), `~/.cache/agent-build` |
 | `AGENT_BUILD_MAX_WAIT` | Default for `--max-wait`, minutes | 10 |
 | `AGENT_BUILD_LIMITS` | Hold limits in minutes, for example `heavy=45,gpu=90` | heavy 30, light 10, gpu 60, sim 120 |
-| `AGENT_BUILD_MIN_FREE_PCT` | Free-memory floor, percent of total; 0 turns it off | 10 |
+| `AGENT_BUILD_MIN_FREE_PCT` | Free-memory floor, percent of total; 0 turns off both floor and macOS pressure gating | 10 |
+| `AGENT_BUILD_MAX_MEM_PRESSURE` | Highest allowed macOS `kern.memorystatus_vm_pressure_level` (`1` normal, `2` warning, `0` off) | 1 (0 if min free is 0) |
+| `AGENT_BUILD_MAX_LOAD` | 1-minute host load average cap for non-burst `heavy`/`sim` admission; `0` turns it off | `3.0 × cores` |
+| `AGENT_BUILD_NICE` | CPU niceness for non-light managed jobs (`--light` uses 10, `--zero-contention` uses 0) | 5 |
+| `AGENT_BUILD_QOS` | macOS `taskpolicy -c` QoS clamp (`utility`, `background`, `maintenance`, or `off`) | `utility` |
+| `AGENT_BUILD_IO_POLICY` | macOS `taskpolicy -d` disk I/O policy (`utility`, `throttle`, etc., or `off`) | `throttle` (`--light`), `utility` (other) |
 | `AGENT_BUILD_STRICT_AFTER` | Seconds a multi-slot waiter leaves its unblocked slots open to later jobs | 120 |
 | `AGENT_BUILD_PASS_MAX` | Longest limit, in minutes, of a job that may run ahead on a reserved slot; 0 turns that off | 15 |
 | `AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT` | Highest live GPU device utilization that permits a burst when shared holders have declared the entire GPU budget | 85 |

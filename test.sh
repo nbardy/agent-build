@@ -5,8 +5,10 @@ here="$(cd "$(dirname "$0")" && pwd)"
 ab="$here/agent-build"
 T="$(mktemp -d "${TMPDIR:-/tmp}/agent-build-test.XXXXXX")"
 export AGENT_BUILD_DIR="$T" AGENT_BUILD_MIN_FREE_PCT=0 AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT=0
+export AGENT_BUILD_TEST_MEM_PRESSURE=1 AGENT_BUILD_TEST_LOAD=0
 unset AGENT_BUILD_HELD AGENT_BUILD_ENV AGENT_BUILD_GPU_PIDFILE AGENT_BUILD_GPU_ENV AGENT_BUILD_LIMITS AGENT_BUILD_MAX_WAIT
-unset AGENT_BUILD_STRICT_AFTER AGENT_BUILD_PASS_MAX
+unset AGENT_BUILD_STRICT_AFTER AGENT_BUILD_PASS_MAX AGENT_BUILD_MAX_MEM_PRESSURE AGENT_BUILD_MAX_LOAD
+unset AGENT_BUILD_QOS AGENT_BUILD_IO_POLICY AGENT_BUILD_NICE
 fail=0
 check() { if [[ "$2" == "$3" ]]; then echo "ok   $1"; else echo "FAIL $1: got '$2', want '$3'"; fail=1; fi; }
 has() { if [[ "$2" == *"$3"* ]]; then echo "ok   $1"; else echo "FAIL $1: '$2' lacks '$3'"; fail=1; fi; }
