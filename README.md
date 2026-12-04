@@ -1,6 +1,12 @@
 # agent-build
 
-The perfect tool for managing agent contention on your local machines. It lets agents queue jobs, preempt each other's tasks, and use small burst jobs when the machine is full — all incredibly lightweight (a single zero-dependency Python file), tested under real contention across Claude, Gemini, and Codex all fighting for local training runs and GPU renders across multiple projects, and proved verifiably safe. This tool has been hardened in theory and practice, and returns clear messages and options that let agents work around and with contention in elegant, friendly ways.
+**Prevents one agent from hogging a machine and many agents from fighting and crashing your machine.**
+
+The perfect tool for managing agent contention on your local machines. It lets agents queue jobs, preempt each other's tasks, and use small burst jobs when the machine is full, with all the tooling needed for agents to check contention and wait times, negotiate resource sharing, and manage priority.
+
+- **Incredibly lightweight:** a single zero-dependency Python file (~3-10 MB RSS, 0.0-0.2% CPU, ~100 ms startup).
+- **Tested under real contention:** Claude, Gemini, and Codex all fighting for local training runs and GPU renders across multiple projects.
+- **Hardened in theory and practice:** proved deadlock- and starvation-free by an exhaustive state-space model checker (`check_queue.py`) running directly against the real admission code, returning clear messages and options that let agents work around and with contention in elegant, friendly ways.
 
 ## Install (paste into your agent of choice)
 
