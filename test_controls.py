@@ -538,6 +538,64 @@ signal.pause()
         self.assertEqual(out2["OMP_NUM_THREADS"], "7")
         self.assertEqual(out2["CARGO_BUILD_JOBS"], "2")
 
+    def test_swap_gate_blocks_general_and_stricter_gpu_share(self):
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
+        self.env["AGENT_BUILD_TEST_FREE_DISK_GB"] = "100"
+        self.env["AGENT_BUILD_MAX_SWAP_GB"] = "16"
+        self.env["AGENT_BUILD_GPU_SHARE_MAX_SWAP_GB"] = "8"
+        self.env["AGENT_BUILD_TEST_SWAP_GB"] = "17.5"
+        self.assertIn("swap: 17.5 GiB used exceeds 16.0 GiB limit",
+                      self.ctl("--max-wait", "0", "true", code=69))
+        # At 9.5 GiB swap, first --gpu-share job starts, but stacking a second --gpu-share job is blocked.
+        self.env["AGENT_BUILD_TEST_SWAP_GB"] = "9.5"
+        holder = self.start("--gpu-share", "sleep", "30")
+        until(lambda: self.record(holder, "running") is not None)
+        self.assertIn("swap: 9.5 GiB used exceeds 8.0 GiB limit",
+                      self.ctl("--gpu-share", "--max-wait", "0", "true", code=69))
+        self.ctl("--cancel", holder.pid, "swap test done")
+        self.assertEqual(holder.wait(timeout=20), 75)
+        self.assertIn("swap 9.5 GiB used", self.ctl("--status"))
+
+    def test_disk_gate_blocks_heavy_allows_light_until_emergency(self):
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
+        self.env["AGENT_BUILD_TEST_SWAP_GB"] = "0"
+        self.env["AGENT_BUILD_MIN_FREE_DISK_GB"] = "20"
+        self.env["AGENT_BUILD_TEST_FREE_DISK_GB"] = "12.0"
+        self.assertIn("disk: 12.0 GiB free is below 20.0 GiB floor",
+                      self.ctl("--heavy", "--max-wait", "0", "true", code=69))
+        # Light jobs stay allowed above the 5 GiB emergency floor so cleanup tools can run.
+        self.ctl("--light", "--max-wait", "0", "true")
+        self.env["AGENT_BUILD_TEST_FREE_DISK_GB"] = "3.0"
+        self.assertIn("disk: 3.0 GiB free is below 5.0 GiB floor",
+                      self.ctl("--light", "--max-wait", "0", "true", code=69))
+        self.assertIn("disk 3.0 GiB free", self.ctl("--status"))
+
+    def test_gpu_share_default_mem_when_omitted(self):
+        # 24 GiB total, 7 GiB available (29%): above 20% share floor, but omitting --mem
+        # adds the 4 GiB conservative default (leaving 3 GiB = 12.5% < 20% -> blocked).
+        # Explicit --mem 0 overrides the default and admits cleanly.
+        mem = (7 * ab.GIB, 24 * ab.GIB)
+        running_gpu = [{"pid": 1, "slots": [ab.GPU], "state": "running"}]
+        job_omitted = {"slots": [ab.GPU], "mem_gb": None, "memory_floors": (10.0, 20.0)}
+        job_explicit_zero = {"slots": [ab.GPU], "mem_gb": 0.0, "memory_floors": (10.0, 20.0)}
+        with patch.dict(os.environ, {"AGENT_BUILD_MIN_FREE_PCT": "10", "AGENT_BUILD_GPU_SHARE_DEFAULT_MEM_GB": "4"}, clear=False):
+            self.assertEqual(ab.memory_block(job_omitted, mem, 0, running_gpu, pressure=1, swap_gb=0.0, disk_gb=100.0)[0], "memory")
+            self.assertIsNone(ab.memory_block(job_explicit_zero, mem, 0, running_gpu, pressure=1, swap_gb=0.0, disk_gb=100.0))
+
+    def test_events_ledger_records_admit_and_finish(self):
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "0"
+        self.ctl("--light", "true")
+        ev_path = os.path.join(self.env["AGENT_BUILD_DIR"], "events.jsonl")
+        self.assertTrue(os.path.exists(ev_path))
+        with open(ev_path) as f:
+            events = [json.loads(line) for line in f]
+        kinds = [e["event"] for e in events]
+        self.assertIn("admit", kinds)
+        self.assertIn("finish", kinds)
+        admit = next(e for e in events if e["event"] == "admit")
+        self.assertEqual(admit["slots"], ["light"])
+        self.assertIn("true", admit["cmd"])
+
 
 if __name__ == "__main__":
     unittest.main()
