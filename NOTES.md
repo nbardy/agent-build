@@ -7,6 +7,23 @@ the next change can be judged against the same evidence.
 The machine: one 24 GB Apple-silicon laptop, one user, 5 to 20 coding agents at a time across
 several projects (Rust builds and test suites, GPU renders and training, long CPU simulations).
 
+## 10 Dec 2026: two forced resets from process-table stalls under memory pressure
+
+**Seen.** 9 Dec 02:44 and 10 Dec 15:50, both ended by a held power button (`btn_rst` panic).
+Before each, pressure sat at critical for 10+ minutes: ~11 GiB compressed, 9-15 GiB swap, <500 MB
+free. At 15:50:36 every `proc_find` caller blocked uninterruptibly and never returned: the
+`forceReset-full` panic log shows 11 tasks stuck ~160 s, `runningboardd` (via
+`coalition_policy_set`) from the first second, which froze app management and so the UI. The only
+task in exec transition was pid 78442, an agent-build child of `Python` becoming `sysctl`
+(shown as `-78442`). The 9 Dec stall began 5 s after a `sysctl` spawn. Load was only ~7, so this
+was memory, not CPU. Resident at the reset: 5 trainers ~1.5-2 GB each, 7 agy ~0.4-1.6 GB, a 2.6 GB
+game, Chrome.
+
+**Changed.** Waiters poll admission every <=0.5 s, and each poll forked `sysctl` twice and `vm_stat`
+once, most often exactly when pressure was critical. Those reads are now in-process
+(`sysctlbyname`, `host_statistics64`). Default swap ceilings drop from 16/8 GiB to 6/4 GiB: the
+freezes happened between 9 and 15 GiB. Running jobs are still never paused; that is open.
+
 ## 4 Dec 2026: hidden unified-memory pressure, equal QoS, and Chrome falling back to software rendering
 
 **Seen.** On a 10-core / 24 GB Apple Silicon Mac running 2× shared MLX trainers (`50% + 50% gpu`),

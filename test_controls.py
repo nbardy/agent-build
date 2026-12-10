@@ -447,23 +447,16 @@ signal.pause()
         self.assertEqual(int(bench.splitlines()[0].strip()), cur)
 
     def test_macos_memory_excludes_dirty_inactive_pages(self):
-        vm_out = (
-            "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
-            "Pages free:                              100000.\n"
-            "Pages active:                            300000.\n"
-            "Pages inactive:                          400000.\n"
-            "Pages speculative:                         4000.\n"
-            "Pages purgeable:                           1000.\n"
-            "File-backed pages:                       100000.\n"
-            "Anonymous pages:                         604000.\n"
-        )
+        # Raw kernel counts: vm_stat would print "Pages free: 100000" (free minus speculative).
+        vm = ab._VmStats64(free=104000, active=300000, inactive=400000, speculative=4000,
+                           purgeable=1000, external=100000, internal=604000)
         total = 24 * ab.GIB
         page = 16384
         def fake_sysconf(name):
             return total // page if name == "SC_PHYS_PAGES" else page
         with (patch.object(ab.sys, "platform", "darwin"),
               patch.object(ab.os, "sysconf", side_effect=fake_sysconf),
-              patch.object(ab.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=vm_out))):
+              patch.object(ab, "_vm_stats", return_value=vm)):
             avail, tot = ab.memory()
         self.assertEqual(tot, total)
         # free (100000) + purgeable (1000) + min(404000, 100000) // 2 = 151000 pages (not 505000).
