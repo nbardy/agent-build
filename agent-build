@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """agent-build: shared slots for heavy work on one machine, with a visible queue.
 
+  agent-build policy [set [interactive|shared|overnight] [--no-training] [--no-exclusive]
+                          [--max-cpu PCT] [--max-gpu PCT] [--max-minutes N]]
+  agent-build message PID "text" | cancel [--block] PID "reason" | unblock KEY
+  agent-build status [--watch] | events
+  Job options include --agent NAME, --reason TEXT and --training.
+
   agent-build [CLASS ...] [OPTION ...] COMMAND [ARG ...]
       Wait for the slots, run COMMAND, release them. Exit status is COMMAND's.
 
@@ -38,6 +44,9 @@ however the wrapper ends, so there is never a stale lock to clean up.
 """
 
 from contextlib import contextmanager
+import argparse
+import hashlib
+import re
 import ctypes
 import errno
 import fcntl
@@ -443,6 +452,7 @@ def record_event(d, event, job, **extra):
         "cpu_pct": job.get("cpu_pct"),
         "mem_gb": job.get("mem_gb"),
         "limit_min": job.get("limit_min"),
+        "agent": job.get("agent"),
         "reason": job.get("reason"),
         "label": job.get("label"),
     }
@@ -538,10 +548,11 @@ def memory():
             # with the file cache below.
             free = vm.free - vm.speculative + vm.purgeable
             # On macOS, inactive pages include dirty anonymous pages that must be compressed
-            # or swapped before reuse. Count only half of evictable file-backed cache (matching
-            # Linux MemAvailable semantics) so dirty anonymous heap is never treated as free RAM.
+            # or swapped before reuse. Bound evictable pages by clean file-backed cache
+            # (vm.external) and count 80% of it (keeping kernel memory_pressure == normal
+            # gating intact) so healthy macOS disk cache doesn't stall idle builds.
             evictable_file = min(vm.inactive + vm.speculative, vm.external)
-            return (free + evictable_file // 2) * page, total
+            return (free + (evictable_file * 4) // 5) * page, total
         fields = {}
         with open("/proc/meminfo") as f:
             for line in f:
@@ -957,7 +968,8 @@ def queue_key(job, now):
     if aged:
         priority = PRIORITIES["high"]
     lane = 6 if job.get("mode") == ZERO_CONTENTION else 3 if aged or job.get("mode") == BURST else 0
-    return -priority - lane, job.get("seq", 0)
+    short = job.get("short", False) and not aged and not lane
+    return -priority - lane, -int(short), job.get("seq", 0)
 
 
 def aging_deadline(waiting, now, front=False):
@@ -1047,10 +1059,108 @@ def stop_group(child, signum):
     return child.wait()
 
 
-def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, priority=0, preemptible=False,
-        mode=None, timing_path=None):
+PROFILES = {"interactive": (20, 25, 3), "shared": (50, 50, 10), "overnight": (100, 100, 120)}
+
+
+def policy_path(d):
+    root = d if os.environ.get("AGENT_BUILD_DIR") else os.path.expanduser("~/.config/agent-build")
+    return os.path.join(root, "policy.json")
+
+
+def policy(d):
+    try:
+        with open(policy_path(d)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def configure(args):
+    parser = argparse.ArgumentParser(prog="agent-build policy set")
+    parser.add_argument("profile", nargs="?", choices=PROFILES)
+    for name in ("cpu", "gpu", "minutes"):
+        parser.add_argument("--max-" + name, type=float)
+    for name in ("training", "exclusive"):
+        parser.add_argument("--no-" + name, dest=name, action="store_false", default=None)
+        parser.add_argument("--allow-" + name, dest=name, action="store_true", default=None)
     d = state_dir()
-    if mode is None and os.environ.get("AGENT_BUILD", "on") == "off":
+    if not args or args == ["show"]:
+        print(json.dumps(policy(d) or {"profile":"legacy"}, indent=2))
+        return 0
+    if args[0] != "set":
+        parser.error("expected set or show")
+    opts = vars(parser.parse_args(args[1:]))
+    with budget_guard(d):
+        rules = policy(d)
+        profile = opts.pop("profile")
+        if profile or not rules:
+            profile = profile or "shared"
+            cpu, gpu, duration = PROFILES[profile]
+            rules = dict(profile=profile, max_cpu=cpu, max_gpu=gpu, max_minutes=duration,
+                         training=False, exclusive=profile == "overnight")
+        for key, value in opts.items():
+            if value is None:
+                continue
+            if key.startswith("max_") and (not math.isfinite(value) or value <= 0 or
+                    (key != "max_minutes" and value > 100)):
+                parser.error("invalid " + key)
+            rules[key] = value
+        path = policy_path(d)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_atomic(path, json.dumps(rules) + "\n")
+    return configure([])
+
+
+def block_path(d, key):
+    return os.path.join(d, "blocked." + key)
+
+
+def rejection(d, job, rules):
+    try:
+        with open(block_path(d, job["key"])) as f:
+            return "retry blocked (%s) %s" % (job["key"], f.read().strip())
+    except FileNotFoundError:
+        pass
+    if not rules:
+        return
+    if job["training"] and not rules["training"]:
+        return "local training is paused. Do not retry."
+    if not rules["exclusive"] and (job["gpu_pct"] >= 100 or job.get("mode") == ZERO_CONTENTION):
+        return "exclusive jobs paused. Use --gpu-share for non-timing work."
+    for field, cap in (("cpu_pct", "max_cpu"), ("gpu_pct", "max_gpu"), ("limit_min", "max_minutes")):
+        if job[field] > rules[cap]:
+            return "%s exceeds %s=%g" % (field, cap, rules[cap])
+
+
+def message(args):
+    if len(args) < 2 or not args[0].isdigit() or not " ".join(args[1:]).strip():
+        raise SystemExit('usage: agent-build message PID "text"')
+    d, pid = state_dir(), int(args[0])
+    note = " ".join(" ".join(args[1:]).split())
+    with budget_guard(d):
+        j = next((j for j in jobs(d) if j["pid"] == pid), None)
+        if not j or not j.get("key"):
+            raise SystemExit("No live message-capable wrapper for this PID")
+        with open(os.path.join(d, "mail.%d" % pid), "a") as f:
+            f.write(note + "\n")
+        j["last_message"] = note
+        write_atomic(os.path.join(d, "job.%d" % pid), json.dumps(j))
+        record_event(d, "message", j, text=note)
+    print("Queued for pid %d: %s" % (pid, note))
+    return 0
+
+
+def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, priority=0, preemptible=False,
+        mode=None, timing_path=None, agent=None, explanation=None, training=False):
+    rules = policy(state_dir())
+    key = hashlib.sha256(json.dumps([os.getcwd(), cmd]).encode()).hexdigest()[:20]
+    training = training or bool(re.search(
+        r"(?<![a-zA-Z0-9_])(?:train(?:ing)?|finetune|fine_tune|compare_b200|stratified_replay)(?![a-zA-Z0-9])",
+        " ".join(cmd), re.I))
+    if rules and training and not rules["training"]:
+        raise SystemExit("agent-build: local training is paused. Do not retry.")
+    d = state_dir()
+    if not rules and mode is None and os.environ.get("AGENT_BUILD", "on") == "off":
         os.execvp(cmd[0], cmd)
     above = held_above(d)
     if (mode == ZERO_CONTENTION and above) or (mode == BURST and GPU in above):
@@ -1065,6 +1175,8 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
     if mode == BURST:
         default_limit = min(1.5, default_limit)
     limit_min, reason = declared if declared else (default_limit, None)
+    if rules and not declared:
+        limit_min = min(limit_min, rules["max_minutes"])
     burst_ceiling = pct(os.environ.get("AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT", "85"),
                         "AGENT_BUILD_GPU_BURST_MAX_DEVICE_PCT") if mode == BURST else None
     settle_s = 0.0
@@ -1078,18 +1190,44 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
             return 2
     eff_gpu_pct = float(gpu_pct) if GPU in need else 0.0
     eff_cpu_pct = default_cpu_pct(need) if cpu_pct is None else float(cpu_pct)
+    if rules and cpu_pct is None:
+        eff_cpu_pct = min(eff_cpu_pct, rules["max_cpu"])
     memory_floor = floor_pct()
     share_floor = gpu_share_floor_pct() if mode != BURST and GPU in need and eff_gpu_pct < 100 else memory_floor
     label = "%s in %s" % (os.path.basename(cmd[0]), os.getcwd())
+    agent = agent or os.getenv("AGENT_BUILD_AGENT") or ("codex" if os.getenv("CODEX_THREAD_ID") else "claude" if os.getenv("CLAUDECODE") else "caller-%d" % os.getppid())
+    reason = explanation or reason or "Run " + next((os.path.basename(x) for x in cmd[1:] if x.endswith((".py", ".sh")) and " " not in x), os.path.basename(cmd[0]))
+    if rules or not agent.startswith("caller-"):
+        label = "[%s] %s" % (agent, label)
+    mail = os.path.join(d, "mail.%d" % me)
     job_path = os.path.join(d, "job.%d" % me)
     cancel_path = os.path.join(d, "cancel.%d" % me)
     preempt_path = os.path.join(d, "preempt.%d" % me)
-    job = {"pid": me, "slots": need, "label": label, "preemptible": preemptible,
+    job = {"short": bool(rules and limit_min <= 2), "key": key, "training": training, "agent": agent, "pid": me, "slots": need, "label": label, "preemptible": preemptible,
            "mem_gb": mem_gb, "limit_min": limit_min, "reason": reason,
            "memory_floors": (memory_floor, share_floor),
            "gpu_pct": eff_gpu_pct, "cpu_pct": eff_cpu_pct}
     if mode:
         job["mode"] = mode
+    def denied():
+        why = rejection(d, job, policy(d))
+        if why:
+            record_event(d, "denied", job, text=why)
+            print("agent-build:", why, file=sys.stderr)
+        return why
+
+    # Sender and receiver serialize against final cleanup and PID reuse.
+    def deliver():
+        if os.path.exists(mail):
+            with open(mail) as f:
+                for line in f:
+                    job["last_message"] = line.rstrip()
+                    print("agent-build message:", line.rstrip(), file=sys.stderr, flush=True)
+                    record_event(d, "delivered", job, text=line.rstrip())
+            os.unlink(mail)
+
+    if denied():
+        return 2
     locks = {s: lock_for(d, s, eff_gpu_pct) for s in need}
     stopped = 0
 
@@ -1216,6 +1354,9 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                 # A bump and admission must agree on the same record, including writes to blocked_on.
                 live = {j["pid"]: j for j in jobs(d, sweep=True)}
                 job.update(live.pop(me))
+                deliver()
+                if denied():
+                    return 2
                 started = time.time()
                 block = try_all(live.values(), started, passed)
                 if block is None:
@@ -1323,6 +1464,9 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
             return 127
         slept = 0.0
         while child.poll() is None:
+            if os.path.exists(mail):
+                with budget_guard(d):
+                    deliver()
             now = time.monotonic()
             if stopped:
                 code = stop_group(child, stopped)
@@ -1406,15 +1550,17 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, on_signal)
     with budget_guard(d):
-        for path in (cancel_path, preempt_path):
+        for path in (cancel_path, preempt_path, mail):
             if os.path.exists(path):  # left by a dead wrapper with this PID
                 os.unlink(path)
         enqueue(priority)
+        record_event(d, "queued", job)
     requeued = False
     while True:
         code = attempt(requeued)
         cancelled = None
         with budget_guard(d):
+            deliver()
             for lock in locks.values():
                 lock.release()
             if os.path.exists(cancel_path):
@@ -1450,6 +1596,14 @@ def status():
         now = time.time()
         live = jobs(d, sweep=True)
         held = {s: lock_for(d, s).holder() for s in SLOTS}
+    rules = policy(d)
+    if rules:
+        print("policy %s | per job %g%% cpu, %g%% gpu, %gm | training %s | exclusive %s" %
+              (rules["profile"], rules["max_cpu"], rules["max_gpu"], rules["max_minutes"],
+               "allowed" if rules["training"] else "paused", "allowed" if rules["exclusive"] else "paused"))
+    for j in live:
+        if j.get("last_message"):
+            print("pid %d message: %s" % (j["pid"], j["last_message"]))
     ours = {j["pid"]: j for j in live}
     running = [j for j in live if j["state"] == "running"]
     lim = limits()
@@ -1510,6 +1664,7 @@ def status():
     for n, j in enumerate(waiting, 1):
         res = " (%.0f%% cpu%s, %s)" % (job_cpu_pct(j), ", %.0f%% gpu" % job_gpu_pct(j) if GPU in j["slots"] else "", flags(j))
         print("queue %d: pid %d, waiting %s for %s%s: %s" % (n, j["pid"], ago(j["since"]), names(j["slots"]), res, j["label"]))
+        print("  %s (limit %gm)" % (j.get("reason") or "legacy job", j.get("limit_min", 0)))
     used_cpu = sum(job_cpu_pct(j) for j in running)
     used_gpu = sum(job_gpu_pct(j) for j in gpu_holders) if gpu_holders else (100.0 if held[GPU] else 0.0)
     print("budget cpu %.0f%%/%.0f%% | gpu %.0f%%/%.0f%%" % (used_cpu, cpu_max_util(), used_gpu, gpu_max_util()))
@@ -1573,7 +1728,7 @@ def reorder(action, args):
     return 0
 
 
-def stop_job(action, args):
+def stop_job(action, args, block=False):
     d = state_dir()
     explicit = args and args[0].isdigit()
     reason = " ".join(args[1:] if explicit else args).strip()
@@ -1603,6 +1758,11 @@ def stop_job(action, args):
             # Only the wrapper signals its child group. A late request cannot signal a restarted command.
             print("agent-build: requested preemption of pid %d." % pid)
             return 0
+        if block:
+            if not job or not job.get("key"):
+                raise SystemExit("Cannot block retries for a legacy or missing job")
+            write_atomic(block_path(d, job["key"]), reason)
+            print("Retry blocked. Release with agent-build unblock " + job["key"])
         if job:
             write_atomic(os.path.join(d, "cancel.%d" % pid), "%s (cancelled from %s)\n" % (reason, os.getcwd()))
         elif not any(h and h.get("owner") == pid for h in (lock_for(d, s).holder() for s in SLOTS)):
@@ -1637,7 +1797,34 @@ def main(argv):
     if not argv or argv[0] in ("-h", "--help"):
         sys.stdout.write(__doc__)
         return 0 if argv else 2
-    if argv[0] == "--status":
+    if argv[0] == "events":
+        path = os.path.join(state_dir(), "events.jsonl")
+        with open(path, "a"):
+            pass
+        os.execvp("tail", ["tail", "-n", "10", "-F", path])
+    if argv[0] == "policy":
+        return configure(argv[1:])
+    if argv[0] in ("message", "--message"):
+        return message(argv[1:])
+    if argv[0] == "unblock" and len(argv) == 2 and re.fullmatch("[0-9a-f]{20}", argv[1]):
+        with budget_guard(state_dir()):
+            os.unlink(block_path(state_dir(), argv[1]))
+        return 0
+    if argv[0] in ("cancel", "--cancel") and argv[1:2] == ["--block"]:
+        if len(argv) < 4 or not argv[2].isdigit():
+            raise SystemExit('usage: agent-build cancel --block PID "reason"')
+        return stop_job("--cancel", argv[2:], True)
+    if argv[0] == "cancel":
+        argv[0] = "--cancel"
+    if argv[0] in ("status", "--status"):
+        if argv[1:] == ["--watch"]:
+            try:
+                while True:
+                    status()
+                    sys.stdout.flush()
+                    time.sleep(2)
+            except KeyboardInterrupt:
+                return 0
         return status()
     if argv[0] in ("--bump", "--demote"):
         return reorder(argv[0], argv[1:])
@@ -1645,6 +1832,8 @@ def main(argv):
         return stop_job(argv[0], argv[1:])
     priority, preemptible = PRIORITIES["normal"], False
     want, mem_gb, declared, gpu_pct, cpu_pct = set(), None, None, None, None
+    agent = explanation = None
+    training = False
     mode, timing_path = None, None
     max_wait = minutes(os.environ.get("AGENT_BUILD_MAX_WAIT", "10"), "AGENT_BUILD_MAX_WAIT")
     i = 0
@@ -1687,6 +1876,18 @@ def main(argv):
             elif opt == "--priority" and argv[i + 1] in PRIORITIES:
                 priority = PRIORITIES[argv[i + 1]]
                 i += 2
+            elif opt in ("--reason", "--agent"):
+                value = " ".join(argv[i + 1].split())
+                if not value or value.startswith("--"):
+                    raise ValueError
+                if opt == "--reason":
+                    explanation = value
+                else:
+                    agent = value
+                i += 2
+            elif opt == "--training":
+                training = True
+                i += 1
             elif opt == "--preemptible":
                 preemptible = True
                 i += 1
@@ -1730,7 +1931,8 @@ def main(argv):
         return 2
     return run(want or {HEAVY}, argv[i:], mem_gb, max_wait, declared,
                gpu_pct=100.0 if gpu_pct is None else gpu_pct, cpu_pct=cpu_pct, priority=priority,
-               preemptible=preemptible, mode=mode, timing_path=timing_path)
+               preemptible=preemptible, mode=mode, timing_path=timing_path,
+               agent=agent, explanation=explanation, training=training)
 
 
 if __name__ == "__main__":

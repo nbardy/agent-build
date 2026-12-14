@@ -1,5 +1,36 @@
 # agent-build
 
+## Shared machine controls
+
+```sh
+agent-build policy set shared
+agent-build --agent chassis --reason "Check suspension travel" --sim --cpu 20 -- ./check
+agent-build status --watch
+agent-build events
+agent-build message 1234 "Please finish this batch"
+agent-build cancel --block 1234 "Paused until review"
+agent-build unblock KEY
+```
+
+The owner sets policy in ~/.config/agent-build/policy.json. An explicit AGENT_BUILD_DIR
+isolates policy and queue together for tests. Unconfigured installs retain legacy limits.
+Interactive, shared and overnight profiles set per-job CPU/GPU/minutes to 20/25/3,
+50/50/10 and 100/100/120. Use lowercase profile names. Overnight permits exclusive work.
+All profiles pause training until the owner sets `policy set --allow-training`.
+Declare training with --training. Name detection also catches common launchers but
+cannot inspect arbitrary scripts. These controls rely on cooperation. Explicit requests
+above policy are refused. Use --gpu-share or --gpu-util 25 for shared work.
+Jobs of two minutes or less go first within an unaged priority class.
+Waiting wrappers recheck limits. Running jobs keep their original budgets.
+
+Give each job --reason or a --max-minutes explanation. Older callers get a generated
+action label. Messages go to wrapper stderr and events records delivery to that stream.
+Use plain text without secrets. Only updated wrappers receive messages. Normal cancel
+is one-time. --block remembers the exact working directory and argument list until
+unblocked or queue state is cleared. The key appears on cancellation and retry.
+Only the owner should change policy or release a block.
+
+
 **Prevents one agent from hogging a machine and many agents from fighting and crashing your machine.**
 
 The perfect tool for managing agent contention on your local machines. It lets agents queue jobs, preempt each other's tasks, and use small burst jobs when the machine is full, with all the tooling needed for agents to check contention and wait times, negotiate resource sharing, and manage priority.
