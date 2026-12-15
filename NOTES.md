@@ -7,6 +7,18 @@ the next change can be judged against the same evidence.
 The machine: one 24 GB Apple-silicon laptop, one user, 5 to 20 coding agents at a time across
 several projects (Rust builds and test suites, GPU renders and training, long CPU simulations).
 
+## 16 Dec 2026: every slot free, and the queue still stuck
+
+**Seen.** Twelve jobs waited up to 71 minutes with all four slots free: memory 7-9% available, pressure
+warning, GPU 74-97% busy. The cause was one MLX trainer an agent had started with plain `uv run`. It held
+15 GiB, 10 of it compressed, so `ps` and an RSS sort showed it at about 150 MB, below Chrome. `top`'s MEM
+column found it. Stopping it took available memory from 9% to 40% and the queue moved.
+
+**Changed.** `--status` ends with the large processes agent-build did not start (over 2 GiB, 100% of a core
+or 20% of the GPU) and the agent session each came from. Memory is the kernel's footprint, which counts
+compressed pages; GPU time is per process from `AGXDeviceUserClient`. macOS only, this user's processes only.
+It reports and never acts: admission already waits on memory, pressure and load.
+
 ## 10 Dec 2026: two forced resets from process-table stalls under memory pressure
 
 **Seen.** 9 Dec 02:44 and 10 Dec 15:50, both ended by a held power button (`btn_rst` panic).

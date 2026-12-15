@@ -1646,6 +1646,120 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         requeued = True
 
 
+class _RusageV0(ctypes.Structure):  # <sys/resource.h> struct rusage_info_v0
+    _fields_ = [("uuid", ctypes.c_uint8 * 16)] + \
+               [(n, ctypes.c_uint64) for n in ("user", "system", "pkg_idle_wkups", "interrupt_wkups", "pageins",
+                                               "wired", "resident", "footprint", "start", "exit")]
+
+
+class _Timebase(ctypes.Structure):  # <mach/mach_time.h>
+    _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+
+def process_usage():
+    """{pid: (CPU seconds, memory footprint bytes)} for this user's processes; macOS only.
+
+    Footprint, not RSS (2026-12-16): a trainer started outside agent-build held 15 GiB, 10 of it
+    compressed, and stalled the whole queue while `ps` showed it at 150 MB. No fork here."""
+    if sys.platform != "darwin":
+        return {}
+    lib = ctypes.CDLL(None, use_errno=True)
+    tb = _Timebase()
+    lib.mach_timebase_info(ctypes.byref(tb))
+    room = lib.proc_listallpids(None, 0) + 64
+    pids = (ctypes.c_int * room)()
+    out = {}
+    for pid in pids[:max(0, lib.proc_listallpids(pids, ctypes.sizeof(pids)))]:
+        r = _RusageV0()
+        if pid > 0 and lib.proc_pid_rusage(pid, 0, ctypes.byref(r)) == 0:
+            out[pid] = ((r.user + r.system) * tb.numer / tb.denom / 1e9, r.footprint)
+    return out
+
+
+def process_gpu_seconds():
+    """{pid: GPU seconds used so far} from the macOS GPU clients; {} when it cannot be read."""
+    if sys.platform != "darwin":
+        return {}
+    try:
+        result = subprocess.run(["ioreg", "-a", "-r", "-d", "1", "-w", "0", "-c", "AGXDeviceUserClient"],
+                                capture_output=True, check=True, timeout=2)
+        clients = plistlib.loads(result.stdout) if result.stdout else []
+    except (OSError, subprocess.SubprocessError, ValueError, ExpatError):
+        return {}
+    out = {}
+    for client in clients:
+        owner = re.match(r"pid (\d+),", str(client.get("IOUserClientCreator", "")))
+        if owner:
+            used = sum(u.get("accumulatedGPUTime", 0) for u in client.get("AppUsage") or [])
+            out[int(owner[1])] = out.get(int(owner[1]), 0.0) + used / 1e9
+    return out
+
+
+def process_table():
+    """{pid: (ppid, pgid, command)}."""
+    try:
+        text = subprocess.run(["ps", "-Awwo", "pid=,ppid=,pgid=,command="], capture_output=True, text=True, errors="replace").stdout
+    except OSError:
+        return {}
+    rows = (line.split(None, 3) for line in text.splitlines())
+    return {int(f[0]): (int(f[1]), int(f[2]), f[3]) for f in rows if len(f) == 4}
+
+
+def short_command(command):
+    """The program, and for an interpreter its module or script. Never other arguments: they may hold secrets."""
+    words = command.split()
+    name = os.path.basename(words[0]) if words else "?"
+    if not re.match(r"(python|node|bun|ruby|bash|sh|zsh)[\d.]*$", name, re.I):
+        # An app path with spaces splits badly; its bundle name says enough.
+        app = re.search(r"/([^/]+)\.(?:app|xpc)/", command)
+        return app[1] if app else name
+    if len(words) > 2 and words[1] == "-m":
+        return "%s -m %s" % (name, words[2])
+    script = words[1] if len(words) > 1 and not words[1].startswith("-") else None
+    return "%s %s" % (name, os.path.basename(script)) if script else name
+
+
+# What counts as large enough to explain a stalled queue: GiB, % of one core, % of the GPU.
+OUTSIDE_MEM_GB, OUTSIDE_CPU_PCT, OUTSIDE_GPU_PCT, OUTSIDE_ROWS = 2.0, 100.0, 20.0, 6
+
+
+def outside_work(table, managed, before, after, seconds):
+    """The large processes that no agent-build job started, largest first: (pid, GiB, cpu %, gpu %,
+    command, agent). `managed` are wrapper pids; `before`/`after` are (process_usage, process_gpu_seconds)."""
+    kids = {}
+    for pid, (ppid, _, _) in table.items():
+        kids.setdefault(ppid, []).append(pid)
+    ours, todo = set(), [k for root in managed for k in kids.get(root, [])]
+    while todo:
+        pid = todo.pop()
+        if pid not in ours:
+            ours.add(pid)
+            todo.extend(kids.get(pid, []))
+    # A job runs in its own process group, so a child whose parent has exited is still the job's.
+    groups = {table[pid][1] for pid in ours}
+    ours |= set(managed) | {pid for pid, row in table.items() if row[1] in groups}
+
+    rows = []
+    for pid, (cpu_s, footprint) in after[0].items():
+        if pid in ours or pid not in table:
+            continue
+        gb = footprint / GIB
+        cpu = 100.0 * max(0.0, cpu_s - before[0].get(pid, (cpu_s, 0))[0]) / seconds
+        gpu_s = after[1].get(pid, 0.0)
+        gpu = 100.0 * max(0.0, gpu_s - before[1].get(pid, gpu_s)) / seconds
+        if gb < OUTSIDE_MEM_GB and cpu < OUTSIDE_CPU_PCT and gpu < OUTSIDE_GPU_PCT:
+            continue
+        agent, up, seen = None, table[pid][0], set()
+        while up in table and up not in seen and agent is None:
+            seen.add(up)
+            name = os.path.basename((table[up][2].split() or ["?"])[0])
+            agent = "%s pid %d" % (name, up) if name in ("codex", "claude", "agy") else None
+            up = table[up][0]
+        rows.append((pid, gb, cpu, gpu, short_command(table[pid][2]), agent))
+    weight = lambda r: max(r[1] / OUTSIDE_MEM_GB, r[2] / OUTSIDE_CPU_PCT, r[3] / OUTSIDE_GPU_PCT)
+    return sorted(rows, key=weight, reverse=True)
+
+
 def status():
     d = state_dir()
     with budget_guard(d):
@@ -1667,8 +1781,11 @@ def status():
     owners = sorted({h["owner"] for h in held.values() if h} | {j["pid"] for j in gpu_holders})
     # Wrapper polling can use a CPU tick while its command is asleep.
     before = {p: cpu_seconds(p, include_root=p not in ours) for p in owners}
-    if owners:
+    host_gpu = process_gpu_seconds()
+    host_before, sampled = (process_usage(), host_gpu), time.monotonic()
+    if owners or host_before[0]:
         time.sleep(1.0)
+    host_after, sampled = (process_usage(), process_gpu_seconds()), time.monotonic() - sampled
     busy = {p: ("busy" if cpu_seconds(p, include_root=p not in ours) - before[p] > 0.01 else "idle") for p in owners}
     # The busy/idle hint is CPU time. A GPU job can be working flat out with almost none, so on
     # the gpu slot an idle CPU is reported as exactly that, not as an idle job.
@@ -1753,6 +1870,14 @@ def status():
         cap_load = max_load()
         cap_note = " (heavy/sim start below %.1f)" % cap_load if cap_load > 0 else ""
         print("host load %.1f (1m)%s" % (load1, cap_note))
+    if host_after[0]:
+        large = outside_work(process_table(), {*owners, *ours}, host_before, host_after, sampled)
+        print("outside agent-build: %s" % ("%d large process%s (over %.0f GiB, %.0f%% of a core or %.0f%% gpu)"
+              % (len(large), "" if len(large) == 1 else "es", OUTSIDE_MEM_GB, OUTSIDE_CPU_PCT, OUTSIDE_GPU_PCT)
+              if large else "nothing large"))
+        for pid, gb, cpu, gpu, command, agent in large[:OUTSIDE_ROWS]:
+            print("  pid %d: %.1f GiB, %.0f%% cpu, %.0f%% gpu: %s%s"
+                  % (pid, gb, cpu, gpu, command, " (started by %s)" % agent if agent else ""))
     return 0
 
 

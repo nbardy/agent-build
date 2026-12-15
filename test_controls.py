@@ -552,6 +552,35 @@ signal.pause()
         self.assertEqual(holder.wait(timeout=20), 75)
         self.assertIn("swap 9.5 GiB used", self.ctl("--status"))
 
+    def test_status_names_large_work_outside_agent_build(self):
+        # Fix-guard (2026-12-16): every slot read "free" while a 15 GiB trainer run straight from an
+        # agent starved the queue, and nothing in --status pointed at it.
+        table = {1: (0, 1, "/sbin/launchd"), 50: (1, 50, "agy -r session"), 51: (50, 50, "uv run python -m train.run"),
+                 52: (51, 50, "/repo/.venv/bin/python3 -m train.run --api-key SECRET"),
+                 60: (1, 60, "python3 agent-build --gpu x"), 61: (60, 61, "/bin/render"), 62: (1, 61, "/bin/orphan"),
+                 70: (1, 70, "/usr/bin/small")}
+        usage = lambda t: {51: (0, ab.GIB // 10), 52: (t, 15 * ab.GIB), 61: (t, 9 * ab.GIB), 62: (t, 9 * ab.GIB),
+                           70: (0, ab.GIB)}
+        rows = ab.outside_work(table, {60}, (usage(0), {52: 1.0}), (usage(2), {52: 2.0}), 2.0)
+        # The job's own tree and its orphan (same process group) are not "outside"; secrets are not shown.
+        self.assertEqual(rows, [(52, 15.0, 100.0, 50.0, "python3 -m train.run", "agy pid 50")])
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS process accounting")
+    def test_process_usage_counts_memory_and_cpu(self):
+        child = subprocess.Popen([sys.executable, "-c",
+                                  "import time; b = bytearray(b'x') * (300 << 20); t = time.process_time()\n"
+                                  "while time.process_time() - t < 0.5: pass\n"
+                                  "print('ready', flush=True); time.sleep(30)"], stdout=subprocess.PIPE, text=True)
+        try:
+            self.assertEqual(child.stdout.readline().strip(), "ready")
+            cpu, footprint = ab.process_usage()[child.pid]
+            self.assertGreater(footprint, 300 << 20)
+            self.assertTrue(0.5 <= cpu < 10, cpu)  # the timebase: ticks read as ns would give ~0.01
+        finally:
+            child.kill()
+            child.wait()
+            child.stdout.close()
+
     def test_swap_gate_ignores_idle_swap(self):
         # Fix-guard (2026-12-15): idle swap over the ceiling (pressure normal, not growing) held
         # the whole queue for ~3 h. Over the ceiling, only ACTIVE swap blocks.

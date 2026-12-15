@@ -119,7 +119,7 @@ Classes combine. The job gets every slot it names, or waits holding none.
 
 | Command | Meaning |
 |---|---|
-| `agent-build --status` | Every slot's holder, age, busy or idle, and limit; the queue in order; available memory and live macOS GPU telemetry when available. |
+| `agent-build --status` | Every slot's holder, age, busy or idle, and limit; the queue in order; available memory and live macOS GPU telemetry when available. On macOS it also lists large processes agent-build did not start (over 2 GiB, 100% of a core or 20% of the GPU), and the agent session that did. |
 | `agent-build --bump PID [PRIORITY]` | Move a waiter to the front of the specified tier (default `high`) and print its queue position. |
 | `agent-build --demote PID` | Move a waiter to the back at low priority and print its queue position. |
 | `agent-build --preempt [PID] REASON` | Ask a running preemptible job to yield, then automatically restart. With no PID, target the heavy holder. |
