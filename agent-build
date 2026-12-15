@@ -619,6 +619,55 @@ def swap_used_gb():
         return None
 
 
+_SWAPOUT_SAMPLE = None  # ((monotonic seconds, swapouts pages), MiB/s or None) of the previous reading
+
+
+def swapout_rate():
+    """Host swap-out rate in MiB/s over the last >=1 s, or None when unavailable.
+
+    Fix-guard (2026-12-15): macOS keeps paged-out data in swap long after the memory is free,
+    so `vm.swapusage.used` stayed at 8 GiB with pressure normal and 6 GiB reclaimable cache,
+    and the static 6 GiB ceiling held ~20 queued jobs for ~3 h. Swap is only dangerous while
+    it is GROWING; this measures that. Guard: test_swap_gate_ignores_idle_swap."""
+    global _SWAPOUT_SAMPLE
+    if "AGENT_BUILD_TEST_SWAPOUT_MIB_S" in os.environ:
+        return _env_num("AGENT_BUILD_TEST_SWAPOUT_MIB_S", float)
+    if "AGENT_BUILD_TEST_SWAP_GB" in os.environ:
+        return None  # a faked swap level with no faked rate: unknown, so the ceiling applies
+    if sys.platform != "darwin":
+        return None
+    try:
+        # No sleep: this runs under the budget lock. A waiting job polls, so the rate comes from
+        # its previous poll; the very first reading is unknown (the ceiling applies) until then.
+        page = os.sysconf("SC_PAGE_SIZE")
+        now = (time.monotonic(), _vm_stats().swapouts)
+        prev, rate = _SWAPOUT_SAMPLE if _SWAPOUT_SAMPLE else (None, None)
+        if prev is not None and now[0] - prev[0] < 1.0:
+            return rate
+        if prev is not None:
+            rate = max(0, now[1] - prev[1]) * page / (1024.0 * 1024.0) / (now[0] - prev[0])
+        _SWAPOUT_SAMPLE = (now, rate)
+        return rate
+    except (OSError, ValueError):
+        return None
+
+
+def max_swapout_mib_s():
+    """Swap-out rate (MiB/s) above which swap over the ceiling counts as active."""
+    return _env_num("AGENT_BUILD_MAX_SWAPOUT_MIB_S", float, 4.0)
+
+
+def hard_max_swap_gb():
+    """Swap level (GiB) that blocks admission even when idle (<=0 disables)."""
+    cap = max_swap_gb()
+    if "AGENT_BUILD_HARD_MAX_SWAP_GB" in os.environ:
+        v = _env_num("AGENT_BUILD_HARD_MAX_SWAP_GB", float)
+        return 0.0 if v is None else v
+    # The 2026-12-09/10 freezes reached 9-15 GiB with pressure critical: idle swap past 12 GiB
+    # on a 24 GiB host is not trusted, whatever the rate says.
+    return 2.0 * cap if cap > 0 else 0.0
+
+
 def max_swap_gb():
     """Max active host swap (GiB) allowed for general admission (<=0 disables)."""
     if "AGENT_BUILD_MAX_SWAP_GB" in os.environ:
@@ -776,7 +825,7 @@ def gpu_share_floor_pct():
     return float(os.environ.get("AGENT_BUILD_GPU_SHARE_MIN_FREE_PCT", str(max(30.0, floor_pct()))))
 
 
-def memory_block(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, disk_gb=None):
+def memory_block(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, disk_gb=None, swap_rate=None):
     cap = max_mem_pressure()
     if cap > 0 and pressure is not None and pressure > cap:
         return ("memory_pressure", (pressure, cap))
@@ -788,7 +837,13 @@ def memory_block(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, 
     sharing_gpu = bool(running_gpu) and GPU in slots and job.get("mode") != BURST
     cap_swap = gpu_share_max_swap_gb() if sharing_gpu else max_swap_gb()
     if cap_swap > 0 and swap_gb is not None and swap_gb > cap_swap:
-        return ("swap", (swap_gb, cap_swap))
+        # Over the ceiling, swap blocks only while it is active: growing faster than
+        # max_swapout_mib_s, an unknown rate, pressure above normal, or past the hard ceiling.
+        hard = hard_max_swap_gb()
+        idle = (swap_rate is not None and swap_rate <= max_swapout_mib_s()
+                and (pressure is None or pressure <= 1) and not (hard > 0 and swap_gb > hard))
+        if not idle:
+            return ("swap", (swap_gb, cap_swap))
     if not mem:
         return ("memory_unknown", None) if job.get("mode") == BURST else None
     floor, share_floor = job.get("memory_floors", (floor_pct(), gpu_share_floor_pct()))
@@ -1260,6 +1315,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         cap_p = max_mem_pressure()
         pressure = memory_pressure() if cap_p > 0 else None
         swap_gb = swap_used_gb() if (max_swap_gb() > 0 or gpu_share_max_swap_gb() > 0) else None
+        swap_rate = swapout_rate() if swap_gb is not None else None
         disk_gb = free_disk_gb(d) if min_free_disk_gb() > 0 else None
         load1 = host_load_1m() if max_load() > 0 else None
         mem, mem_read = None, False
@@ -1271,7 +1327,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
                     # A waiter's last poll can predate memory recovery. Restore its reservation
                     # for this decision as soon as the same snapshot clears its memory gate.
                     recovered = {j["pid"] for j in memory_waiters
-                                 if memory_block(j, mem, recent_gb, running_gpu, pressure, swap_gb, disk_gb) is None}
+                                 if memory_block(j, mem, recent_gb, running_gpu, pressure, swap_gb, disk_gb, swap_rate) is None}
                     others = [dict(j, blocked_on=None) if j["pid"] in recovered else j for j in others]
             load_waiters = [j for j in others if j["state"] == "waiting" and j.get("blocked_on") == "load"]
             if load_waiters:
@@ -1283,7 +1339,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         if cap_p > 0 and pressure is not None and pressure > cap_p:
             return ("memory_pressure", (pressure, cap_p))
         mem_now = mem if mem_read else memory()
-        block = memory_block(job, mem_now, recent_gb, running_gpu, pressure, swap_gb, disk_gb)
+        block = memory_block(job, mem_now, recent_gb, running_gpu, pressure, swap_gb, disk_gb, swap_rate)
         if block is not None:
             return block
         taken = []
@@ -1329,7 +1385,7 @@ def run(want, cmd, mem_gb, max_wait_min, declared, gpu_pct=100.0, cpu_pct=None, 
         if kind == "memory_pressure":
             return "memory pressure: %s (level %d > %d max)" % (MEM_PRESSURE_NAMES.get(what[0], str(what[0])), what[0], what[1])
         if kind == "swap":
-            return "swap: %.1f GiB used exceeds %.1f GiB limit" % (what[0], what[1])
+            return "swap: %.1f GiB used exceeds %.1f GiB limit and is active (growing, pressure above normal, or past the hard ceiling)" % (what[0], what[1])
         if kind == "disk":
             return "disk: %.1f GiB free is below %.1f GiB floor (AGENT_BUILD_MIN_FREE_DISK_GB)" % (what[0], what[1])
         if kind == "memory_unknown":

@@ -549,6 +549,26 @@ signal.pause()
         self.assertEqual(holder.wait(timeout=20), 75)
         self.assertIn("swap 9.5 GiB used", self.ctl("--status"))
 
+    def test_swap_gate_ignores_idle_swap(self):
+        # Fix-guard (2026-12-15): idle swap over the ceiling (pressure normal, not growing) held
+        # the whole queue for ~3 h. Over the ceiling, only ACTIVE swap blocks.
+        self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
+        self.env["AGENT_BUILD_TEST_FREE_DISK_GB"] = "100"
+        self.env["AGENT_BUILD_MAX_SWAP_GB"] = "6"
+        self.env["AGENT_BUILD_TEST_MEM_PRESSURE"] = "1"
+        self.env["AGENT_BUILD_TEST_SWAP_GB"] = "8.1"
+        self.env["AGENT_BUILD_TEST_SWAPOUT_MIB_S"] = "0.5"
+        self.ctl("--max-wait", "0", "true")  # idle: admitted
+        self.env["AGENT_BUILD_TEST_SWAPOUT_MIB_S"] = "40"
+        self.assertIn("swap: 8.1 GiB used exceeds 6.0 GiB limit and is active",
+                      self.ctl("--max-wait", "0", "true", code=69))  # growing: blocked
+        self.env["AGENT_BUILD_TEST_SWAPOUT_MIB_S"] = "0.5"
+        self.env["AGENT_BUILD_TEST_MEM_PRESSURE"] = "2"
+        self.ctl("--max-wait", "0", "true", code=69)  # pressure warning: blocked
+        self.env["AGENT_BUILD_TEST_MEM_PRESSURE"] = "1"
+        self.env["AGENT_BUILD_TEST_SWAP_GB"] = "12.5"
+        self.ctl("--max-wait", "0", "true", code=69)  # past the 2x hard ceiling: blocked even idle
+
     def test_disk_gate_blocks_heavy_allows_light_until_emergency(self):
         self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
         self.env["AGENT_BUILD_TEST_SWAP_GB"] = "0"
