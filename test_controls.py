@@ -459,8 +459,8 @@ signal.pause()
               patch.object(ab, "_vm_stats", return_value=vm)):
             avail, tot = ab.memory()
         self.assertEqual(tot, total)
-        # free (100000) + purgeable (1000) + min(404000, 100000) // 2 = 151000 pages (not 505000).
-        self.assertEqual(avail, 151000 * page)
+        # free (100000) + purgeable (1000) + 80% of min(404000, 100000) = 181000 pages (not 505000).
+        self.assertEqual(avail, 181000 * page)
 
     def test_memory_pressure_blocks_all_classes_including_burst(self):
         self.env["AGENT_BUILD_MIN_FREE_PCT"] = "1"
