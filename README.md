@@ -277,7 +277,7 @@ chmod +x ~/.local/bin/agent-build
 - **Memory.** Nothing starts while available memory (after the job's `--mem`, and the `--mem`
   of jobs started in the last minute — two minutes for GPU jobs) is under the floor, or while
   macOS reports elevated kernel memory pressure (`kern.memorystatus_vm_pressure_level` > 1,
-  warning/critical). Available means free + purgeable + half of evictable file-backed cache on
+  warning/critical). Available means free + purgeable + 80% of evictable file-backed cache on
   macOS (never counting dirty anonymous `inactive` pages) and `MemAvailable` on Linux.
 - **Launch priority & I/O.** Managed jobs yield to interactive desktop UI at launch: on macOS
   they run under `taskpolicy -c utility -d utility` (`-d throttle` for `--light`) plus `nice 5`
@@ -312,6 +312,7 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | No job holds a slot without bound | the wrapper stops its job at the limit | `test.sh`: a job past its class limit exits 75 |
 | No caller blocks for ever | the bounded wait | `test.sh`: a bounded wait exits 69 |
 | Nothing starts under the memory floor | `try_all` reads memory before taking slots | `test.sh`: below the floor nothing starts |
+| Swap over the ceiling blocks only while active: growing, rate unknown, pressure above normal, or past the hard ceiling; idle leftover swap never holds the queue | `memory_block` with `swapout_rate` | `check_queue.py`: SWAP_STUCK, SWAP_VIOLATION, SWAP_RATE (every swap level, rate, pressure and class); `test_controls.py`: `test_swap_gate_ignores_idle_swap` |
 | A night's sleep does not use up a wait or a limit | awake-time clocks; the holder moves its recorded start | ❌ not tested: a test cannot make the machine sleep |
 | A slot held through another tool is bounded | ❌ its limit is reported in `--status`, not enforced | |
 | A job stays inside its slot | ❌ if the wrapper is killed with SIGKILL the job runs on, unlocked | |
@@ -328,6 +329,9 @@ Every promise names the thing that keeps it. A row marked ❌ is a promise the t
 | `AGENT_BUILD_LIMITS` | Hold limits in minutes, for example `heavy=45,gpu=90` | heavy 30, light 10, gpu 60, sim 120 |
 | `AGENT_BUILD_MIN_FREE_PCT` | Free-memory floor, percent of total; 0 turns off both floor and macOS pressure gating | 10 |
 | `AGENT_BUILD_MAX_MEM_PRESSURE` | Highest allowed macOS `kern.memorystatus_vm_pressure_level` (`1` normal, `2` warning, `0` off) | 1 (0 if min free is 0) |
+| `AGENT_BUILD_MAX_SWAP_GB` | Swap ceiling, GiB. Over it, a job waits only while swap is active (see the next two rows); `0` turns swap gating off | 6 |
+| `AGENT_BUILD_MAX_SWAPOUT_MIB_S` | Swap-out rate, MiB/s, above which swap over the ceiling counts as growing | 4 |
+| `AGENT_BUILD_HARD_MAX_SWAP_GB` | Swap that blocks even when idle; `0` turns it off | 2 × `AGENT_BUILD_MAX_SWAP_GB` |
 | `AGENT_BUILD_MAX_LOAD` | 1-minute host load average cap for non-burst `heavy`/`sim` admission; `0` turns it off | `3.0 × cores` |
 | `AGENT_BUILD_NICE` | CPU niceness for non-light managed jobs (`--light` uses 10, `--zero-contention` uses 0) | 5 |
 | `AGENT_BUILD_QOS` | macOS `taskpolicy -c` QoS clamp (`utility`, `background`, `maintenance`, or `off`; sets `-d throttle` for `--light` or non-`utility`) | `utility` |

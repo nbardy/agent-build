@@ -415,6 +415,57 @@ def check_resource_gates():
         problems.append("BURST_HEADROOM: burst blocked at 15% free and normal pressure")
     if ab.memory_block(share, (25 * ab.GIB, 100 * ab.GIB), 0, [train], pressure=1) is not None:
         problems.append("MEMORY_RECOVERY: shared gpu waiter still blocked at 25% free and normal pressure")
+    problems += check_swap_gate(heavy, light, burst, share, train)
+    return problems
+
+
+def check_swap_gate(heavy, light, burst, share, train):
+    """Every combination of swap level, swap-out rate, pressure and job class, against the rule:
+    swap over a job's ceiling blocks exactly when it is active (growing, rate unknown, pressure
+    above normal, or past the hard ceiling). SWAP_STUCK is the 2026-12-15 incident: idle swap
+    held the whole queue for ~3 h."""
+    problems = []
+    saved = {k: os.environ.pop(k, None) for k in ("AGENT_BUILD_MAX_SWAP_GB", "AGENT_BUILD_GPU_SHARE_MAX_SWAP_GB",
+                                                   "AGENT_BUILD_HARD_MAX_SWAP_GB", "AGENT_BUILD_MAX_SWAPOUT_MIB_S",
+                                                   "AGENT_BUILD_MIN_FREE_PCT", "AGENT_BUILD_MAX_MEM_PRESSURE",
+                                                   "AGENT_BUILD_TEST_SWAP_GB", "AGENT_BUILD_TEST_SWAPOUT_MIB_S")}
+    try:
+        rate_cap, hard = ab.max_swapout_mib_s(), 2 * ab.max_swap_gb()  # the spec's own ceiling, not the code's
+        mem = (90 * ab.GIB, 100 * ab.GIB)
+        for name, job, running_gpu in (("heavy", heavy, []), ("light", light, []), ("burst", burst, [train]),
+                                       ("share", share, [train])):
+            cap = ab.gpu_share_max_swap_gb() if name == "share" else ab.max_swap_gb()
+            for swap in [x / 2 for x in range(0, 41)]:
+                for rate in (None, 0.0, rate_cap, rate_cap + 0.5, 40.0):
+                    for pressure in (1, 2, 4):
+                        if pressure > 1 and name == "burst":
+                            continue  # pressure blocks bursts before swap is read (PRESSURE_VIOLATION covers it)
+                        blk = ab.memory_block(job, mem, 0, running_gpu, pressure=pressure, swap_gb=swap,
+                                              swap_rate=rate)
+                        idle = rate is not None and rate <= rate_cap and pressure == 1 and swap <= hard
+                        state = "%s swap=%.1f cap=%.1f rate=%s pressure=%d" % (name, swap, cap, rate, pressure)
+                        if swap > cap and not idle and blk is None:
+                            problems.append("SWAP_VIOLATION: active swap admitted: " + state)
+                        if (swap <= cap or idle) and pressure == 1 and blk is not None:
+                            problems.append("SWAP_STUCK: idle swap blocked (%s): %s" % (blk[0], state))
+        # The rate is unknown only until the next poll: two samples a second apart give a number.
+        clock, outs = [1000.0], [0]
+        real_mono, real_vm = ab.time.monotonic, ab._vm_stats
+        ab.time.monotonic = lambda: clock[0]
+        ab._vm_stats = lambda: type("V", (), {"swapouts": outs[0]})()
+        ab._SWAPOUT_SAMPLE = None
+        try:
+            if sys.platform == "darwin":
+                first = ab.swapout_rate()
+                clock[0] += 1.5
+                second = ab.swapout_rate()
+                if first is not None or second is None or second != 0.0:
+                    problems.append("SWAP_RATE: rate %r then %r over two idle polls, expected None then 0.0"
+                                    % (first, second))
+        finally:
+            ab.time.monotonic, ab._vm_stats, ab._SWAPOUT_SAMPLE = real_mono, real_vm, None
+    finally:
+        os.environ.update({k: v for k, v in saved.items() if v is not None})
     return problems
 
 
@@ -662,8 +713,18 @@ def _load_mapped_to_cpu(block):
     return "cpu" if block[0] == "load" else _blocked_on_for(block)
 
 
-def _burst_ignores_pressure(job, mem, recent_gb, running_gpu, pressure=None):
-    return _memory_block(job, mem, recent_gb, running_gpu, None if job.get("mode") == ab.BURST else pressure)
+def _sticky_swap(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, disk_gb=None, swap_rate=None):
+    return _memory_block(job, mem, recent_gb, running_gpu, pressure, swap_gb, disk_gb, None)
+
+
+def _swap_ignores_rate(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, disk_gb=None, swap_rate=None):
+    return _memory_block(job, mem, recent_gb, running_gpu, pressure, swap_gb, disk_gb, 0.0)
+
+
+def _burst_ignores_pressure(job, mem, recent_gb, running_gpu, pressure=None, swap_gb=None, disk_gb=None,
+                            swap_rate=None):
+    return _memory_block(job, mem, recent_gb, running_gpu, None if job.get("mode") == ab.BURST else pressure,
+                         swap_gb, disk_gb, swap_rate)
 
 
 MUTANTS = [
@@ -680,6 +741,9 @@ MUTANTS = [
      "LOAD_ISOLATION"),
     ("resource-gates", "bursts ignore kernel memory pressure", "memory_block", _burst_ignores_pressure,
      "PRESSURE_VIOLATION"),
+    ("resource-gates", "swap over the ceiling blocks even when idle", "memory_block", _sticky_swap, "SWAP_STUCK"),
+    ("resource-gates", "swap ignores its growth rate", "memory_block", _swap_ignores_rate, "SWAP_VIOLATION"),
+    ("resource-gates", "swap has no hard ceiling", "hard_max_swap_gb", lambda: 0.0, "SWAP_VIOLATION"),
 ]
 
 

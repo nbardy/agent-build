@@ -67,7 +67,10 @@ class Controls(unittest.TestCase):
         self.env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_BUILD")}
         self.env.update(AGENT_BUILD_DIR=tmp.name, AGENT_BUILD_MIN_FREE_PCT="0",
                         AGENT_BUILD_TEST_GPU_HW="device=2,renderer=1,tiler=1,in_use_gb=3.2",
-                        AGENT_BUILD_TEST_MEM_PRESSURE="1", AGENT_BUILD_TEST_LOAD="0")
+                        AGENT_BUILD_TEST_MEM_PRESSURE="1", AGENT_BUILD_TEST_LOAD="0",
+                        # The host's real swap leaked in: three memory tests failed whenever the
+                        # machine had swapped past the ceiling (7.8 GiB, 2026-12-15). Swap tests set their own.
+                        AGENT_BUILD_TEST_SWAP_GB="0")
         self.command = [sys.executable, AB]
         self.children = []
         self.addCleanup(self.stop_children)
