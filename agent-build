@@ -1739,7 +1739,9 @@ def status():
     if sw is not None:
         cap_sw = max_swap_gb()
         sh_sw = gpu_share_max_swap_gb()
-        sw_note = " (start below %.0f GiB, gpu-share below %.0f GiB)" % (cap_sw, sh_sw) if cap_sw > 0 else ""
+        hard_sw = hard_max_swap_gb()
+        sw_note = (" (over %.0f GiB, gpu-share %.0f GiB, jobs wait only while swap grows >%.0f MiB/s or pressure rises;"
+                   " always past %.0f GiB)" % (cap_sw, sh_sw, max_swapout_mib_s(), hard_sw)) if cap_sw > 0 else ""
         print("swap %.1f GiB used%s" % (sw, sw_note))
     dk = free_disk_gb(d)
     if dk is not None:
